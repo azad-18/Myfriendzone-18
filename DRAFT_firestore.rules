@@ -1,0 +1,293 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Identity & Primitive Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isBootstrapOwner() {
+      return isSignedIn() && userEmail() == 'azad.01813k@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(emailId) {
+      return emailId is string
+        && emailId.size() >= 3
+        && emailId.size() <= 128
+        && emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isWhitelisted() {
+      return isSignedIn() && (
+        isBootstrapOwner() ||
+        exists(/databases/$(database)/documents/allowed_users/$(userEmail()))
+      );
+    }
+
+    // Entity Blueprint Validators
+    function isValidAllowedUser(data, emailId) {
+      return data.keys().hasAll(['email', 'name', 'added_by', 'created_at'])
+        && data.keys().hasOnly(['email', 'name', 'added_by', 'created_at'])
+        && data.email is string
+        && data.email == emailId
+        && data.email.size() >= 3
+        && data.email.size() <= 128
+        && data.email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 100
+        && data.added_by is string
+        && data.added_by.size() >= 3
+        && data.added_by.size() <= 128
+        && data.created_at is timestamp;
+    }
+
+    function isValidFriendRequest(data, emailId) {
+      return data.keys().hasAll(['email', 'name', 'requested_by', 'created_at'])
+        && data.keys().hasOnly(['email', 'name', 'requested_by', 'created_at'])
+        && data.email is string
+        && data.email == emailId
+        && data.email.size() >= 3
+        && data.email.size() <= 128
+        && data.email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 100
+        && data.requested_by is string
+        && data.requested_by == userEmail()
+        && data.requested_by.size() >= 3
+        && data.requested_by.size() <= 128
+        && data.requested_by.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$')
+        && data.created_at is timestamp;
+    }
+
+    function isValidMediaFile(data) {
+      return data.keys().hasAll([
+          'title',
+          'drive_file_id',
+          'mime_type',
+          'size_bytes',
+          'uploader_email',
+          'uploader_name',
+          'visibility',
+          'shared_with',
+          'created_at'
+        ])
+        && data.keys().hasOnly([
+          'title',
+          'drive_file_id',
+          'file_id',
+          'message_id',
+          'mime_type',
+          'size_bytes',
+          'uploader_email',
+          'uploader_name',
+          'visibility',
+          'shared_with',
+          'created_at'
+        ])
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.drive_file_id is string
+        && data.drive_file_id.size() >= 1
+        && data.drive_file_id.size() <= 256
+        && data.drive_file_id.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('file_id' in data) || (
+          data.file_id is string
+          && data.file_id.size() >= 1
+          && data.file_id.size() <= 256
+          && data.file_id.matches('^[a-zA-Z0-9_\\-]+$')
+        ))
+        && (!('message_id' in data) || (
+          data.message_id is number
+          && data.message_id >= 0
+          && data.message_id <= 9007199254740991
+        ))
+        && data.mime_type is string
+        && data.mime_type.size() >= 3
+        && data.mime_type.size() <= 128
+        && data.size_bytes is number
+        && data.size_bytes >= 0
+        && data.size_bytes <= 10995116277760
+        && data.uploader_email is string
+        && data.uploader_email.size() >= 3
+        && data.uploader_email.size() <= 128
+        && data.uploader_name is string
+        && data.uploader_name.size() >= 1
+        && data.uploader_name.size() <= 100
+        && data.visibility is string
+        && (data.visibility == 'group' || data.visibility == 'personal')
+        && data.shared_with is list
+        && data.shared_with.size() <= 50
+        && (data.shared_with.size() == 0 || (data.shared_with[0] is string && data.shared_with[0].size() <= 128))
+        && data.created_at is timestamp;
+    }
+
+    function isValidFavorite(data) {
+      return data.keys().hasAll(['user_uid', 'user_email', 'file_id', 'created_at'])
+        && data.keys().hasOnly(['user_uid', 'user_email', 'file_id', 'created_at'])
+        && data.user_uid is string
+        && data.user_uid == request.auth.uid
+        && data.user_uid.size() >= 1
+        && data.user_uid.size() <= 128
+        && data.user_uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user_email is string
+        && data.user_email == userEmail()
+        && data.user_email.size() >= 3
+        && data.user_email.size() <= 128
+        && data.user_email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$')
+        && data.file_id is string
+        && data.file_id.size() >= 1
+        && data.file_id.size() <= 128
+        && data.file_id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.created_at is timestamp;
+    }
+
+    // 1. Whitelist Collection: /allowed_users/{emailId}
+    match /allowed_users/{emailId} {
+      allow get: if isSignedIn()
+        && isValidEmailId(emailId)
+        && (emailId == userEmail() || isWhitelisted());
+
+      allow list: if isWhitelisted();
+
+      allow create: if isSignedIn()
+        && isValidEmailId(emailId)
+        && isValidAllowedUser(incoming(), emailId)
+        && incoming().created_at == request.time
+        && isBootstrapOwner();
+
+      allow update: if isSignedIn()
+        && isValidEmailId(emailId)
+        && isValidAllowedUser(incoming(), emailId)
+        && incoming().email == existing().email
+        && incoming().added_by == existing().added_by
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name'])
+        && isBootstrapOwner();
+
+      allow delete: if isSignedIn()
+        && isBootstrapOwner()
+        && emailId != 'azad.01813k@gmail.com';
+    }
+
+    // 2. Pending Friend Requests Collection: /friend_requests/{emailId}
+    match /friend_requests/{emailId} {
+      allow get: if isSignedIn()
+        && isValidEmailId(emailId)
+        && isWhitelisted();
+
+      allow list: if isWhitelisted();
+
+      allow create: if isSignedIn()
+        && isValidEmailId(emailId)
+        && isValidFriendRequest(incoming(), emailId)
+        && incoming().created_at == request.time
+        && isWhitelisted();
+
+      allow update: if false;
+
+      allow delete: if isSignedIn()
+        && (isBootstrapOwner() || existing().requested_by == userEmail())
+        && isWhitelisted();
+    }
+
+    // 3. Media Metadata Collection: /media_files/{fileId}
+    match /media_files/{fileId} {
+      allow get: if isSignedIn()
+        && isValidId(fileId)
+        && (
+          isBootstrapOwner() ||
+          existing().visibility == 'group' ||
+          existing().uploader_email == userEmail() ||
+          (existing().visibility == 'personal' && userEmail() in existing().shared_with)
+        )
+        && isWhitelisted();
+
+      allow list: if isSignedIn()
+        && (
+          isBootstrapOwner() ||
+          existing().visibility == 'group' ||
+          existing().uploader_email == userEmail() ||
+          (existing().visibility == 'personal' && userEmail() in existing().shared_with)
+        )
+        && isWhitelisted();
+
+      allow create: if isSignedIn()
+        && isValidId(fileId)
+        && isValidMediaFile(incoming())
+        && incoming().uploader_email == userEmail()
+        && incoming().created_at == request.time
+        && isWhitelisted();
+
+      allow update: if isSignedIn()
+        && isValidId(fileId)
+        && isValidMediaFile(incoming())
+        && (existing().uploader_email == userEmail() || isBootstrapOwner())
+        && incoming().uploader_email == existing().uploader_email
+        && incoming().mime_type == existing().mime_type
+        && incoming().size_bytes == existing().size_bytes
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'visibility', 'shared_with', 'drive_file_id', 'file_id', 'message_id'])
+        && isWhitelisted();
+
+      allow delete: if isSignedIn()
+        && isValidId(fileId)
+        && (existing().uploader_email == userEmail() || isBootstrapOwner())
+        && isWhitelisted();
+    }
+
+    // 4. User Favorites Collection: /favorites/{favoriteId}
+    match /favorites/{favoriteId} {
+      allow get: if isSignedIn()
+        && isValidId(favoriteId)
+        && existing().user_uid == request.auth.uid
+        && existing().user_email == userEmail()
+        && isWhitelisted();
+
+      allow list: if isSignedIn()
+        && existing().user_email == userEmail()
+        && isWhitelisted();
+
+      allow create: if isSignedIn()
+        && isValidId(favoriteId)
+        && isValidFavorite(incoming())
+        && incoming().created_at == request.time
+        && exists(/databases/$(database)/documents/media_files/$(incoming().file_id))
+        && isWhitelisted();
+
+      allow update: if false;
+
+      allow delete: if isSignedIn()
+        && isValidId(favoriteId)
+        && existing().user_uid == request.auth.uid
+        && existing().user_email == userEmail()
+        && isWhitelisted();
+    }
+  }
+}

@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "AllowedUser": {
+      "title": "AllowedUser",
+      "description": "An admin-approved whitelisted friend circle member permitted to access MyFriendZone Vault.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the friend (matches document ID).",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the friend.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "added_by": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the member who invited this friend.",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user was approved into the whitelist."
+        }
+      },
+      "required": ["email", "name", "added_by", "created_at"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "A pending friend invitation submitted by a non-admin member awaiting Admin approval.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase Google email address of the invited friend (matches document ID).",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the invited friend.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "requested_by": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the circle member who requested the invite.",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the request was submitted."
+        }
+      },
+      "required": ["email", "name", "requested_by", "created_at"]
+    },
+    "MediaFile": {
+      "title": "MediaFile",
+      "description": "Metadata record for a video, photo, or document stored in the Telegram Private Channel storage engine.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Human-readable title of the media file.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "drive_file_id": {
+          "type": "string",
+          "description": "Primary media file identifier (Telegram file_id or vault identifier).",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "file_id": {
+          "type": "string",
+          "description": "Telegram Private Channel file_id returned after upload.",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "message_id": {
+          "type": "integer",
+          "description": "Telegram Private Channel message_id used for streaming resolution and deleteMessage sync."
+        },
+        "mime_type": {
+          "type": "string",
+          "description": "MIME type of the uploaded media (e.g., video/mp4, image/webp).",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "size_bytes": {
+          "type": "integer",
+          "description": "File size in bytes (supports up to 2GB+ via GramJS MTProto)."
+        },
+        "uploader_email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the uploader.",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "uploader_name": {
+          "type": "string",
+          "description": "Display name of the uploader.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Access visibility mode: group (everyone in whitelist) or personal (selected friends only).",
+          "enum": ["group", "personal"]
+        },
+        "shared_with": {
+          "type": "array",
+          "description": "Bounded list of lowercase friend emails granted access when visibility is personal (max 50)."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the media metadata was saved."
+        }
+      },
+      "required": [
+        "title",
+        "drive_file_id",
+        "mime_type",
+        "size_bytes",
+        "uploader_email",
+        "uploader_name",
+        "visibility",
+        "shared_with",
+        "created_at"
+      ]
+    },
+    "Favorite": {
+      "title": "Favorite",
+      "description": "A user's saved favorite media card reference in the favorites collection.",
+      "type": "object",
+      "properties": {
+        "user_uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who favorited the file.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user_email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the user who favorited the file.",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "file_id": {
+          "type": "string",
+          "description": "Document ID of the favorited media file in media_files.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the media file was favorited."
+        }
+      },
+      "required": ["user_uid", "user_email", "file_id", "created_at"]
+    }
+  },
+  "firestore": {
+    "/allowed_users/{emailId}": {
+      "schema": {
+        "$ref": "#/entities/AllowedUser"
+      },
+      "description": "Admin-approved whitelist collection keyed by lowercase email address."
+    },
+    "/friend_requests/{emailId}": {
+      "schema": {
+        "$ref": "#/entities/FriendRequest"
+      },
+      "description": "Pending friend invitations submitted by members awaiting Admin approval."
+    },
+    "/media_files/{fileId}": {
+      "schema": {
+        "$ref": "#/entities/MediaFile"
+      },
+      "description": "Media files metadata collection backing the Group Gallery and Shared With Me tabs."
+    },
+    "/favorites/{favoriteId}": {
+      "schema": {
+        "$ref": "#/entities/Favorite"
+      },
+      "description": "User favorites collection storing hearted media file references."
+    }
+  }
+}
