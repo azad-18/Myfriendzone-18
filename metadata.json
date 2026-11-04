@@ -1,6 +1,6 @@
 {
   "name": "MyFriendZone Vault",
-  "description": "Private high-capacity friend circle media vault powered by Firebase Authentication, Firestore whitelist rules, and Google Drive API v3 5TB storage.",
+  "description": "Private high-capacity friend circle media vault powered by Firebase Authentication, Firestore whitelist rules, and Telegram Private Channel storage.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

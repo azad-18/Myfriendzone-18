@@ -198,11 +198,11 @@ service cloud.firestore {
     }
 
     // 2. Pending Friend Requests Collection: /friend_requests/{emailId}
-    // Non-admin members submit friend invites here; Admin approves or rejects them.
+    // Non-admin members submit friend invites here, or a signed-in user at the login prevention screen can submit their own join request; Admin approves or rejects them.
     match /friend_requests/{emailId} {
       allow get: if isSignedIn()
         && isValidEmailId(emailId)
-        && isWhitelisted();
+        && (emailId == userEmail() || isWhitelisted());
 
       allow list: if isWhitelisted();
 
@@ -210,13 +210,13 @@ service cloud.firestore {
         && isValidEmailId(emailId)
         && isValidFriendRequest(incoming(), emailId)
         && incoming().created_at == request.time
-        && isWhitelisted();
+        && (emailId == userEmail() || isWhitelisted());
 
       allow update: if false;
 
       allow delete: if isSignedIn()
         && (isBootstrapOwner() || existing().requested_by == userEmail())
-        && isWhitelisted();
+        && (emailId == userEmail() || isWhitelisted());
     }
 
     // 3. Media Metadata Collection: /media_files/{fileId}

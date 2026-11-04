@@ -1,32 +1,41 @@
-# MyFriendZone Vault — Next.js App Router & Firestore Security Rules Source Code
+# MyFriendZone Vault — Telegram MTProto Backend, Client & Firestore Reference
 
-This artifact contains the complete production reference files for **MyFriendZone Vault** (extracted from the main website UI so the live application remains strictly a private media vault).
+This artifact contains the production reference architecture for **MyFriendZone Vault**, combining **Firebase Authentication + Cloud Firestore** with the **Telegram Private Channel + GramJS MTProto Storage Engine**.
 
 ---
 
 ## 1. `lib/firebase.ts`
-Loads Firebase keys strictly via `process.env.NEXT_PUBLIC_FIREBASE_*` without hardcoding any API keys.
+Initializes Firebase Authentication and Cloud Firestore using environment variables with fallback support for `firebase-applet-config.json`.
 
 ```typescript
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { initializeFirestore } from 'firebase/firestore';
+import appletConfig from '../firebase-applet-config.json';
 
 const firebaseConfig = {
-  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
-  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
-  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
-  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
-  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || appletConfig.apiKey,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || appletConfig.authDomain,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || appletConfig.projectId,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket,
+  messagingSenderId:
+    process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || appletConfig.messagingSenderId,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || appletConfig.appId,
 };
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
 export const auth = getAuth(app);
-export const db = getFirestore(
+
+const databaseId =
+  process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID ||
+  appletConfig.firestoreDatabaseId ||
+  '(default)';
+
+export const db = initializeFirestore(
   app,
-  process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID || '(default)'
+  { experimentalForceLongPolling: true },
+  databaseId
 );
 
 export const googleProvider = new GoogleAuthProvider();
@@ -37,224 +46,84 @@ googleProvider.setCustomParameters({
 
 ---
 
-## 2A. `app/api/drive/upload-session/route.ts`
-Exchanges server-side Google OAuth2 credentials (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`) for an access token, enables CORS for the request origin, and initializes a Google Drive API v3 Resumable Upload Session (`uploadType=resumable`) inside `GOOGLE_DRIVE_FOLDER_ID`.
+## 2. Telegram Private Channel & GramJS MTProto API Endpoints (`server.ts`)
+
+### Key Endpoints
+- **`POST /api/telegram/upload-init`**: Creates a temporary server file (`/tmp/myfriendzone-vault/chunked_<uploadId>`) for files over `8 MB`.
+- **`PUT /api/telegram/upload-chunk`**: Writes a `4 MB` binary slice at its exact byte offset (`offset = chunkIndex * chunkSize`) and validates `chunkBytes === expectedLength`.
+- **`POST /api/telegram/upload-complete`**: Verifies total assembled bytes, moves the file into `/tmp/myfriendzone-vault/<fastFileId>`, returns HTTP 200 immediately so the client finishes in seconds, and triggers background **GramJS MTProto** upload (`workers: 16`, `requestSize: 512 KB`, `supportsStreaming: true`, `nosoundVideo: false`) to `-1004487494665`.
+- **`GET /api/telegram/upload-status/:fileId`**: Returns the permanent Telegram `file_id` (`tgmsg_<messageId>_...`) and `message_id` once background MTProto delivery completes so the client can backfill Firestore.
+- **`GET /api/drive/stream/:fileId`**:
+  - Serves `206 Partial Content` slices capped at `8 MB` (`8,388,608` bytes) from local disk cache when available.
+  - On cold start (when `/tmp/myfriendzone-vault/` is empty), resolves the Telegram channel message by `messageId` or caption/filename, streams a `2 MB` byte-range directly from Telegram DC5 via `client.iterDownload`, and populates the disk cache atomically via a `.part` file in the background.
+- **`POST /api/telegram/delete`**: Deletes the local cached file and removes the message from the Telegram Private Channel via both Bot API `deleteMessage` and GramJS `client.deleteMessages`.
 
 ```typescript
-import { NextRequest, NextResponse } from 'next/server';
+// Cold-Start Direct MTProto Byte-Range Slicing Example (from server.ts)
+async function streamTelegramMessageRangeViaMtProto(
+  req: express.Request,
+  res: express.Response,
+  msg: any,
+  totalSize: number,
+  contentType: string,
+  safeFileName: string,
+  isDownload: boolean
+): Promise<boolean> {
+  const client = await getGramJsClient();
+  const rangeHeader = req.headers.range;
+  const COLD_STREAM_CHUNK = 2 * 1024 * 1024; // 2 MB slice for instant cold-start response
 
-async function getDriveAccessToken(): Promise<string> {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  const refreshToken = process.env.GOOGLE_REFRESH_TOKEN;
+  let start = 0;
+  let end = Math.min(COLD_STREAM_CHUNK - 1, totalSize - 1);
 
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new Error('Missing server-side Google OAuth2 environment variables.');
+  if (rangeHeader) {
+    const parts = rangeHeader.replace(/bytes=/, '').split('-');
+    const parsedStart = parseInt(parts[0], 10);
+    if (!Number.isNaN(parsedStart) && parsedStart >= 0 && parsedStart < totalSize) {
+      start = parsedStart;
+    }
+    const requestedEnd = parts[1] ? parseInt(parts[1], 10) : totalSize - 1;
+    const validEnd = !Number.isNaN(requestedEnd) ? Math.min(requestedEnd, totalSize - 1) : totalSize - 1;
+    end = Math.min(validEnd, start + COLD_STREAM_CHUNK - 1);
   }
 
-  const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }),
-  });
+  const alignedStart = Math.floor(start / 524288) * 524288;
+  const alignedLimit = end - alignedStart + 1;
+  const chunks: Buffer[] = [];
+  let collected = 0;
 
-  if (!tokenResponse.ok) {
-    const errText = await tokenResponse.text();
-    throw new Error(`Failed to refresh Google access token: ${errText}`);
+  for await (const chunk of client.iterDownload({
+    file: msg.media,
+    offset: bigInt(alignedStart),
+    requestSize: 524288,
+    fileSize: bigInt(totalSize),
+  })) {
+    const buf = Buffer.from(chunk as Uint8Array);
+    chunks.push(buf);
+    collected += buf.length;
+    if (collected >= alignedLimit) break;
   }
 
-  const data = (await tokenResponse.json()) as { access_token: string };
-  return data.access_token;
-}
+  const fullAlignedBuffer = Buffer.concat(chunks);
+  const sliceStart = start - alignedStart;
+  const sliceLength = end - start + 1;
+  const finalSlice = fullAlignedBuffer.subarray(sliceStart, sliceStart + sliceLength);
 
-export async function POST(req: NextRequest) {
-  try {
-    const origin = req.headers.get('origin') || '*';
-    const { fileName, mimeType, sizeBytes } = await req.json();
-    const folderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
-
-    if (!folderId) {
-      return NextResponse.json(
-        { error: 'GOOGLE_DRIVE_FOLDER_ID is not configured on the server.' },
-        { status: 500 }
-      );
-    }
-
-    const accessToken = await getDriveAccessToken();
-
-    const driveRes = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-          'X-Upload-Content-Type': mimeType || 'application/octet-stream',
-          ...(sizeBytes ? { 'X-Upload-Content-Length': String(sizeBytes) } : {}),
-          Origin: origin,
-        },
-        body: JSON.stringify({
-          name: fileName,
-          parents: [folderId],
-        }),
-      }
-    );
-
-    if (!driveRes.ok) {
-      const details = await driveRes.text();
-      return NextResponse.json(
-        { error: 'Failed to initialize Drive resumable session', details },
-        { status: driveRes.status }
-      );
-    }
-
-    const uploadUrl = driveRes.headers.get('location');
-    if (!uploadUrl) {
-      return NextResponse.json(
-        { error: 'Drive did not return a resumable session Location URI' },
-        { status: 502 }
-      );
-    }
-
-    return NextResponse.json(
-      { uploadUrl },
-      {
-        status: 200,
-        headers: {
-          'Access-Control-Allow-Origin': origin,
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        },
-      }
-    );
-  } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 }
-    );
-  }
-}
-```
-
----
-
-## 2B. `app/api/drive/stream/[fileId]/route.ts`
-Next.js Edge Runtime proxy route (`export const runtime = 'edge'`) that streams large videos and photos from Google Drive (`alt=media`), forwards HTTP `Range` headers (`206 Partial Content`) for smooth video scrubbing, and supports `?download=true`.
-
-```typescript
-import { NextRequest } from 'next/server';
-
-export const runtime = 'edge';
-
-async function getDriveAccessToken(): Promise<string> {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  const refreshToken = process.env.GOOGLE_REFRESH_TOKEN;
-
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new Error('Missing server-side Google OAuth2 environment variables.');
-  }
-
-  const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }),
-  });
-
-  if (!tokenResponse.ok) {
-    throw new Error(`Token refresh failed: ${await tokenResponse.text()}`);
-  }
-
-  const data = (await tokenResponse.json()) as { access_token: string };
-  return data.access_token;
-}
-
-export async function GET(
-  req: NextRequest,
-  context: { params: Promise<{ fileId: string }> }
-) {
-  try {
-    const { fileId } = await context.params;
-    const isDownload = req.nextUrl.searchParams.get('download') === 'true';
-    const customName = req.nextUrl.searchParams.get('name') || `vault-${fileId}`;
-    const rangeHeader = req.headers.get('range');
-
-    const accessToken = await getDriveAccessToken();
-
-    const upstreamHeaders = new Headers({
-      Authorization: `Bearer ${accessToken}`,
-    });
-    if (rangeHeader) {
-      upstreamHeaders.set('Range', rangeHeader);
-    }
-
-    const driveResponse = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
-      {
-        method: 'GET',
-        headers: upstreamHeaders,
-      }
-    );
-
-    if (!driveResponse.ok && driveResponse.status !== 206) {
-      return new Response(await driveResponse.text(), {
-        status: driveResponse.status,
-      });
-    }
-
-    const responseHeaders = new Headers();
-    for (const h of [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
-      'etag',
-      'last-modified',
-    ]) {
-      const val = driveResponse.headers.get(h);
-      if (val) responseHeaders.set(h, val);
-    }
-
-    if (!responseHeaders.has('accept-ranges')) {
-      responseHeaders.set('accept-ranges', 'bytes');
-    }
-
-    const safeFileName = customName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    responseHeaders.set(
-      'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="${safeFileName}"`
-    );
-
-    return new Response(driveResponse.body, {
-      status: driveResponse.status,
-      headers: responseHeaders,
-    });
-  } catch (error) {
-    return new Response(
-      error instanceof Error ? error.message : 'Streaming proxy error',
-      { status: 500 }
-    );
-  }
+  res.status(206);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Range', `bytes ${start}-${start + finalSlice.length - 1}/${totalSize}`);
+  res.setHeader('Content-Length', String(finalSlice.length));
+  res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${safeFileName}"`);
+  res.end(finalSlice);
+  return true;
 }
 ```
 
 ---
 
 ## 3. `firestore.rules`
-Hardened Firestore Security Rules enforcing:
-- **Admin Approval for Whitelist (`/allowed_users/{emailId}` & `/friend_requests/{emailId}`)**: Only Admin (`azad.01813k@gmail.com`) can write directly to `allowed_users` or delete members; other members submit invites to `friend_requests` for Admin approval.
-- **Admin Platform Safety Oversight (`/media_files/{fileId}`)**: Admin can inspect, edit, or delete all group and personal shared media across the vault to prevent sensitive file sharing, while regular members can only see `group` files and their own mutual `personal` files (`uploader_email == userEmail()` or `userEmail() in shared_with`).
-- **Personal Favorites (`/favorites/{favoriteId}`)**: Users can save and manage their own favorite media items.
+Hardened Firestore Security Rules enforcing Admin approval (`azad.01813k@gmail.com`), private circle whitelisting, and synchronized metadata access.
 
 ```javascript
 rules_version = '2';

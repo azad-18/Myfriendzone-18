@@ -7,18 +7,18 @@
  *   so <video> playback, scrubbing, and <img> viewing work seamlessly when offline.
  */
 
-const SHELL_CACHE = 'myfriendzone-shell-v3';
-const VAULT_MEDIA_CACHE = 'myfriendzone-vault-media-v3';
-const FONT_CACHE = 'myfriendzone-fonts-v3';
+const SHELL_CACHE = 'myfriendzone-shell-v4';
+const VAULT_MEDIA_CACHE = 'myfriendzone-vault-media-v4';
+const FONT_CACHE = 'myfriendzone-fonts-v4';
 
 const PRECACHE_URLS = [
   '/',
   '/index.html',
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/apple-touch-icon.png',
+  '/manifest.webmanifest?v=4',
+  '/pwa-192x192.png?v=4',
+  '/pwa-512x512.png?v=4',
+  '/pwa-maskable-512x512.png?v=4',
+  '/apple-touch-icon.png?v=4',
 ];
 
 // Extract canonical cache URL and fileId for /api/drive/stream/:fileId requests

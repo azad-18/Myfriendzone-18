@@ -908,6 +908,9 @@ export default function MyFriendZoneVaultPage() {
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [isWhitelisted, setIsWhitelisted] = useState<boolean>(false);
   const [accessDeniedEmail, setAccessDeniedEmail] = useState<string | null>(null);
+  const [accessDeniedName, setAccessDeniedName] = useState<string>('');
+  const [accessRequestPending, setAccessRequestPending] = useState<boolean>(false);
+  const [accessRequestBusy, setAccessRequestBusy] = useState<boolean>(false);
   const [signInBusy, setSignInBusy] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<{
     type: 'success' | 'error';
@@ -1332,7 +1335,7 @@ export default function MyFriendZoneVaultPage() {
         .keys()
         .then((keys) => {
           for (const key of keys) {
-            if (!key.endsWith('-v3')) {
+            if (!key.endsWith('-v4')) {
               window.caches.delete(key).catch(() => {});
             }
           }
@@ -1482,11 +1485,26 @@ export default function MyFriendZoneVaultPage() {
           return;
         }
 
-        // Not in allowed_users -> sign out immediately and show Access Denied screen
-        await signOut(auth);
+        // Not in allowed_users -> keep auth session active so user can tap "Request Access" on the prevention screen
+        const fallbackName = (
+          user.displayName ||
+          normalizedEmail.split('@')[0] ||
+          'Friend'
+        )
+          .trim()
+          .slice(0, 100);
         setCurrentUser(null);
         setIsWhitelisted(false);
         setAccessDeniedEmail(normalizedEmail);
+        setAccessDeniedName(fallbackName);
+
+        try {
+          const reqSnap = await getDoc(doc(db, 'friend_requests', normalizedEmail));
+          setAccessRequestPending(reqSnap.exists());
+        } catch {
+          setAccessRequestPending(false);
+        }
+
         setAuthChecking(false);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -1523,6 +1541,42 @@ export default function MyFriendZoneVaultPage() {
 
     return () => unsubscribe();
   }, []);
+
+  // 1B. Real-Time Listener on Login Prevention Screen:
+  // Tracks pending join request status AND auto-enters the vault the instant Admin approves the user
+  useEffect(() => {
+    if (!accessDeniedEmail || isWhitelisted || !auth.currentUser) return;
+    const cleanEmail = accessDeniedEmail.trim().toLowerCase();
+
+    const unsubAllowed = onSnapshot(
+      doc(db, 'allowed_users', cleanEmail),
+      (snap) => {
+        if (snap.exists() && auth.currentUser) {
+          try {
+            window.localStorage.setItem('mfz_whitelisted_email', cleanEmail);
+          } catch {}
+          setCurrentUser(auth.currentUser);
+          setIsWhitelisted(true);
+          setAccessDeniedEmail(null);
+          setAccessRequestPending(false);
+        }
+      },
+      () => {}
+    );
+
+    const unsubOwnReq = onSnapshot(
+      doc(db, 'friend_requests', cleanEmail),
+      (snap) => {
+        setAccessRequestPending(snap.exists());
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubAllowed();
+      unsubOwnReq();
+    };
+  }, [accessDeniedEmail, isWhitelisted]);
 
   // 2. Attach Real-Time Firestore Listeners ONLY when Authenticated & Whitelisted
   useEffect(() => {
@@ -2962,16 +3016,118 @@ export default function MyFriendZoneVaultPage() {
     );
   }
 
-  // Screen 1B: Access Denied Screen (Logged-in user's email was NOT in the Friend Circle)
+  // Submit a Self Join Request from the Login Prevention Screen
+  const handleSelfRequestAccess = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!accessDeniedEmail || !auth.currentUser) return;
+
+    const cleanEmail = accessDeniedEmail.trim().toLowerCase();
+    const cleanName = (
+      accessDeniedName.trim() ||
+      auth.currentUser.displayName ||
+      cleanEmail.split('@')[0] ||
+      'Friend'
+    )
+      .trim()
+      .slice(0, 100);
+
+    setAccessRequestBusy(true);
+    try {
+      await setDoc(doc(db, 'friend_requests', cleanEmail), {
+        email: cleanEmail,
+        name: cleanName,
+        requested_by: cleanEmail,
+        created_at: serverTimestamp(),
+      });
+      setAccessRequestPending(true);
+      showToast('success', 'Access request sent to Admin for approval!');
+    } catch (error) {
+      try {
+        handleFirestoreError(
+          error,
+          OperationType.CREATE,
+          `friend_requests/${cleanEmail}`
+        );
+      } catch {
+        showToast(
+          'error',
+          'Could not submit access request. Please try again.'
+        );
+      }
+    } finally {
+      setAccessRequestBusy(false);
+    }
+  };
+
+  // Cancel Self Join Request from the Login Prevention Screen
+  const handleCancelSelfRequest = async () => {
+    if (!accessDeniedEmail || !auth.currentUser) return;
+    const cleanEmail = accessDeniedEmail.trim().toLowerCase();
+    setAccessRequestBusy(true);
+    try {
+      await deleteDoc(doc(db, 'friend_requests', cleanEmail));
+      setAccessRequestPending(false);
+      showToast('success', 'Join request cancelled.');
+    } catch {
+      showToast('error', 'Could not cancel request.');
+    } finally {
+      setAccessRequestBusy(false);
+    }
+  };
+
+  // Screen 1B: Access Denied / Prevention Screen (Logged-in user's email is NOT yet in the Friend Circle)
   if (accessDeniedEmail && !isWhitelisted) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-[#1A0508] via-[#2C0E12] to-[#3B1119] text-[#FFF5F7] flex flex-col justify-between p-5 sm:p-10">
+        {/* Toast notification for request status on prevention screen */}
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div
+              initial={{ opacity: 0, y: -20, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -16, scale: 0.95 }}
+              transition={{ type: 'spring', damping: 24, stiffness: 340 }}
+              className="fixed top-6 left-4 right-4 sm:left-auto sm:right-6 z-50 sm:max-w-sm bg-[#3B1119]/95 backdrop-blur-xl border border-[#C2185B]/60 rounded-2xl px-4 py-3 shadow-2xl flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {toastMessage.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span className="text-xs font-medium text-white truncate">
+                  {toastMessage.text}
+                </span>
+              </div>
+              <button
+                onClick={() => setToastMessage(null)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center text-[#E2B8C6] hover:text-white cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <header className="max-w-6xl w-full mx-auto flex items-center justify-between">
-          <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white">
-            MyFriendZone
-          </span>
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/pwa-192x192.png?v=4"
+              alt="MyFriendZone Logo"
+              className="w-9 h-9 rounded-full object-cover border border-[#C2185B]/60 shadow-md shrink-0"
+            />
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white">
+              MyFriendZone
+            </span>
+          </div>
           <button
-            onClick={() => setAccessDeniedEmail(null)}
+            onClick={async () => {
+              try {
+                await signOut(auth);
+              } catch {}
+              setAccessDeniedEmail(null);
+              setAccessRequestPending(false);
+            }}
             className="min-h-[44px] px-3 text-xs font-medium text-[#E2B8C6] hover:text-white transition-colors cursor-pointer flex items-center"
           >
             Back to Sign In
@@ -2993,20 +3149,79 @@ export default function MyFriendZoneVaultPage() {
           <p className="text-xs sm:text-sm text-[#E2B8C6] leading-relaxed mb-5">
             Looks like{' '}
             <span className="font-mono text-white break-all">{accessDeniedEmail}</span>{' '}
-            isn&apos;t on our crew list yet, so we&apos;ve signed you out to keep our memories private.
+            isn&apos;t on our crew list yet. Send a join request below so our Crew Curator can approve you.
           </p>
-          <div className="bg-[#2C0E12]/90 border border-[#8B1E41]/40 rounded-2xl p-4 text-left text-xs text-[#E2B8C6] mb-6 space-y-1">
-            <p className="text-white font-semibold">Want to join the crew?</p>
-            <p>
-              Ask a friend inside the circle to send an invite for{' '}
-              <span className="font-mono text-white break-all">{accessDeniedEmail}</span>{' '}
-              so our admin can approve you.
-            </p>
-          </div>
+
+          {accessRequestPending ? (
+            <div className="bg-[#2C0E12]/95 border border-emerald-500/40 rounded-2xl p-4 text-left text-xs text-[#E2B8C6] mb-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-emerald-300 font-semibold text-xs">
+                  <Clock className="w-4 h-4 animate-pulse shrink-0" />
+                  Request Sent — Awaiting Admin Approval
+                </span>
+              </div>
+              <p className="leading-relaxed">
+                Your join request for{' '}
+                <span className="font-mono text-white break-all">{accessDeniedEmail}</span>{' '}
+                is in the queue. As soon as our Admin approves it, this screen will automatically unlock!
+              </p>
+              <button
+                type="button"
+                onClick={handleCancelSelfRequest}
+                disabled={accessRequestBusy}
+                className="w-full min-h-[40px] px-4 rounded-xl bg-[#3B1119] hover:bg-[#4D1621] border border-[#8B1E41]/60 text-[#FFD0E0] font-medium text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {accessRequestBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <X className="w-3.5 h-3.5" />
+                )}
+                <span>Cancel Join Request</span>
+              </button>
+            </div>
+          ) : (
+            <form
+              onSubmit={handleSelfRequestAccess}
+              className="bg-[#2C0E12]/90 border border-[#8B1E41]/40 rounded-2xl p-4 text-left text-xs text-[#E2B8C6] mb-5 space-y-3"
+            >
+              <div>
+                <label className="block text-[11px] font-semibold text-white mb-1.5">
+                  Your Display Name
+                </label>
+                <input
+                  type="text"
+                  value={accessDeniedName}
+                  onChange={(e) => setAccessDeniedName(e.target.value)}
+                  placeholder="Enter your name for the crew"
+                  maxLength={100}
+                  required
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#1A0508]/90 border border-[#8B1E41]/60 text-white placeholder-[#A67584] text-xs focus:outline-none focus:border-[#FF6090]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={accessRequestBusy}
+                className="w-full min-h-[46px] px-5 rounded-xl bg-gradient-to-r from-[#C2185B] to-[#E91E63] hover:from-[#D81B60] hover:to-[#FF4081] active:scale-[0.98] text-white font-semibold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+              >
+                {accessRequestBusy ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <UserPlus className="w-4 h-4" />
+                )}
+                <span>Request Access to Join</span>
+              </button>
+            </form>
+          )}
+
           <button
-            onClick={handleGoogleSignIn}
+            onClick={async () => {
+              try {
+                await signOut(auth);
+              } catch {}
+              void handleGoogleSignIn();
+            }}
             disabled={signInBusy}
-            className="w-full min-h-[48px] px-5 rounded-2xl bg-gradient-to-r from-[#8B1E41] to-[#C2185B] active:scale-[0.98] text-white font-semibold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+            className="w-full min-h-[46px] px-5 rounded-2xl bg-[#2C0E12] hover:bg-[#3B1119] border border-[#8B1E41]/60 active:scale-[0.98] text-[#FFE4EC] font-semibold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
           >
             {signInBusy ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -3041,9 +3256,11 @@ export default function MyFriendZoneVaultPage() {
         {/* Minimal Mobile-Friendly Brand Header */}
         <header className="relative z-10 max-w-6xl w-full mx-auto flex items-center justify-between pt-1">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#3B1119]/90 border border-[#C2185B]/50 flex items-center justify-center shadow-inner">
-              <Sparkles className="w-4 h-4 text-[#FF6090]" />
-            </div>
+            <img
+              src="/pwa-192x192.png?v=4"
+              alt="MyFriendZone Logo"
+              className="w-9 h-9 rounded-full object-cover border border-[#C2185B]/60 shadow-md shrink-0"
+            />
             <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white">
               MyFriendZone
             </span>
@@ -3065,11 +3282,13 @@ export default function MyFriendZoneVaultPage() {
               initial={{ scale: 0.85, rotate: -6 }}
               animate={{ scale: 1, rotate: 0 }}
               transition={{ type: 'spring', damping: 18, stiffness: 260, delay: 0.08 }}
-              className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#8B1E41] to-[#C2185B] p-[1px] mx-auto shadow-lg"
+              className="w-20 h-20 rounded-full bg-gradient-to-br from-[#8B1E41] to-[#C2185B] p-[2px] mx-auto shadow-xl"
             >
-              <div className="w-full h-full rounded-2xl bg-[#2C0E12] flex items-center justify-center">
-                <Heart className="w-7 h-7 text-[#FF6090] fill-[#FF6090]/25" />
-              </div>
+              <img
+                src="/pwa-512x512.png?v=4"
+                alt="MyFriendZone Vault Emblem"
+                className="w-full h-full rounded-full object-cover"
+              />
             </motion.div>
 
             <div className="space-y-2.5">
@@ -3200,9 +3419,11 @@ export default function MyFriendZoneVaultPage() {
             onClick={() => setActiveTab('group')}
             className="flex items-center gap-2.5 min-h-[44px] cursor-pointer text-left shrink-0"
           >
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#8B1E41] to-[#C2185B] flex items-center justify-center shadow-sm">
-              <Sparkles className="w-4 h-4 text-white" />
-            </div>
+            <img
+              src="/pwa-192x192.png?v=4"
+              alt="MyFriendZone Logo"
+              className="w-8 h-8 rounded-full object-cover border border-[#C2185B]/60 shadow-sm shrink-0"
+            />
             <div>
               <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white block leading-none">
                 MyFriendZone
@@ -4291,14 +4512,22 @@ export default function MyFriendZoneVaultPage() {
                             )}
                           </p>
                           <p className="text-xs text-[#D4A5B2] mt-0.5">
-                            Requested by{' '}
-                            <span className="font-medium text-white">
-                              {isAdmin
-                                ? `${getAddedNameByEmail(
-                                    reqItem.requested_by
-                                  )} (${reqItem.requested_by})`
-                                : getAddedNameByEmail(reqItem.requested_by)}
-                            </span>{' '}
+                            {reqItem.requested_by === reqItem.email ? (
+                              <span className="font-medium text-[#FF80AB]">
+                                Requested directly at login
+                              </span>
+                            ) : (
+                              <>
+                                Requested by{' '}
+                                <span className="font-medium text-white">
+                                  {isAdmin
+                                    ? `${getAddedNameByEmail(
+                                        reqItem.requested_by
+                                      )} (${reqItem.requested_by})`
+                                    : getAddedNameByEmail(reqItem.requested_by)}
+                                </span>
+                              </>
+                            )}{' '}
                             · {formatShortDate(reqItem.created_at)}
                           </p>
                         </div>
@@ -5154,7 +5383,10 @@ export default function MyFriendZoneVaultPage() {
                               {reqItem.name}
                             </p>
                             <p className="text-[10px] font-mono text-[#FFD0E0] truncate">
-                              {reqItem.email} · by {reqItem.requested_by}
+                              {reqItem.email} ·{' '}
+                              {reqItem.requested_by === reqItem.email
+                                ? 'requested at login'
+                                : `by ${reqItem.requested_by}`}
                             </p>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
