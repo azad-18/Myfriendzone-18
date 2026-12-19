@@ -1,6 +1,0 @@
-{
-  "summary":  "Updated architectural and production-hardening blueprint for MyFriendZone Vault covering the Telegram Private Channel + GramJS MTProto storage engine, Cloud Run 32 MB proxy bypass, cold-start self-healing range streaming, and Firebase security rules.",
-  "updatedAt":  "2026-11-02T07:21:07.911380775Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

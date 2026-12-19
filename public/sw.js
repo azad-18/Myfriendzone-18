@@ -1,15 +1,16 @@
 /* eslint-disable no-restricted-globals */
 /**
- * MyFriendZone Service Worker (v1)
+ * MyFriendZone Service Worker (v5)
  * - Caches App Shell, static bundles, fonts, and icons for offline boot
- * - Caches Vault Media (/api/drive/stream/:fileId) with canonical keys
+ * - Caches authorized Vault Media (/api/drive/stream/:fileId) with canonical keys
+ *   (separating ?thumb=1 thumbnails from full media so thumbnails never overwrite full assets)
  * - Synthesizes HTTP 206 Partial Content byte-range responses from cached 200 OK blobs
- *   so <video> playback, scrubbing, and <img> viewing work seamlessly when offline.
+ *   so <video> playback and <img> viewing work seamlessly when offline.
  */
 
-const SHELL_CACHE = 'myfriendzone-shell-v4';
-const VAULT_MEDIA_CACHE = 'myfriendzone-vault-media-v4';
-const FONT_CACHE = 'myfriendzone-fonts-v4';
+const SHELL_CACHE = 'myfriendzone-shell-v5';
+const VAULT_MEDIA_CACHE = 'myfriendzone-vault-media-v5';
+const FONT_CACHE = 'myfriendzone-fonts-v5';
 
 const PRECACHE_URLS = [
   '/',
@@ -21,18 +22,21 @@ const PRECACHE_URLS = [
   '/apple-touch-icon.png?v=4',
 ];
 
-// Extract canonical cache URL and fileId for /api/drive/stream/:fileId requests
 function parseVaultStreamUrl(requestUrl) {
   try {
     const u = new URL(requestUrl, self.location.origin);
-    const match = u.pathname.match(/^\/api\/drive\/stream\/([^/?#]+)/);
+    const match = u.pathname.match(/^\/api\/(?:drive|telegram)\/stream\/([^/?#]+)/);
     if (!match) return null;
     const fileId = decodeURIComponent(match[1]);
-    const canonicalUrl = `${u.origin}/api/drive/stream/${encodeURIComponent(fileId)}`;
+    const isThumb = u.searchParams.get('thumb') === '1';
+    const canonicalUrl = `${u.origin}/api/drive/stream/${encodeURIComponent(fileId)}${
+      isThumb ? '?thumb=1' : ''
+    }`;
     const isDownload = u.searchParams.get('download') === 'true';
     const fileName = u.searchParams.get('name') || `vault-${fileId}`;
     return {
       fileId,
+      isThumb,
       canonicalUrl,
       isDownload,
       fileName,
@@ -42,7 +46,6 @@ function parseVaultStreamUrl(requestUrl) {
   }
 }
 
-// Track in-flight background full-file caching to avoid duplicate fetches
 const inFlightMediaCaches = new Set();
 
 async function listCachedVaultFileIds() {
@@ -52,7 +55,7 @@ async function listCachedVaultFileIds() {
     const ids = [];
     for (const req of requests) {
       const parsed = parseVaultStreamUrl(req.url);
-      if (parsed && parsed.fileId) {
+      if (parsed && parsed.fileId && !parsed.isThumb) {
         ids.push(parsed.fileId);
       }
     }
@@ -71,28 +74,34 @@ async function broadcastToClients(message) {
     for (const client of clients) {
       client.postMessage(message);
     }
-  } catch {
-    // ignore
-  }
+  } catch {}
 }
 
-async function cacheFullVaultStream(canonicalUrl, fileId) {
-  if (!canonicalUrl || inFlightMediaCaches.has(canonicalUrl)) return false;
+function isCacheableMediaResponse(response) {
+  if (!response || !response.ok || response.status !== 200) return false;
+  const ct = String(response.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('application/json') || ct.includes('text/html') || ct.includes('text/plain')) {
+    return false;
+  }
+  return true;
+}
+
+async function cacheFullVaultStream(fetchUrl, canonicalUrl, fileId) {
+  if (!fetchUrl || !canonicalUrl || inFlightMediaCaches.has(canonicalUrl)) return false;
   inFlightMediaCaches.add(canonicalUrl);
   try {
     const cache = await caches.open(VAULT_MEDIA_CACHE);
     const existing = await cache.match(canonicalUrl);
-    if (existing && existing.status === 200) {
+    if (existing && isCacheableMediaResponse(existing)) {
       return true;
     }
 
-    // Fetch full media without Range header so Cache API receives a 200 OK response
-    const response = await fetch(canonicalUrl, {
+    const response = await fetch(fetchUrl, {
       method: 'GET',
       credentials: 'same-origin',
     });
 
-    if (response && response.ok && response.status === 200) {
+    if (isCacheableMediaResponse(response)) {
       await cache.put(canonicalUrl, response.clone());
       const cachedIds = await listCachedVaultFileIds();
       await broadcastToClients({
@@ -110,7 +119,6 @@ async function cacheFullVaultStream(canonicalUrl, fileId) {
   }
 }
 
-// Build a 200 OK or 206 Partial Content response from a cached 200 OK response
 async function serveCachedVaultMedia(cachedResponse, request, parsedInfo) {
   const rangeHeader = request.headers.get('range');
   const contentType =
@@ -130,7 +138,7 @@ async function serveCachedVaultMedia(cachedResponse, request, parsedInfo) {
       if (totalSize > 0) {
         const parts = rangeHeader.replace(/bytes=/i, '').split('-');
         const start = parseInt(parts[0], 10) || 0;
-        const maxChunk = 2 * 1024 * 1024; // Cap open-ended range slices to 2MB
+        const maxChunk = 2 * 1024 * 1024;
         const requestedEnd = parts[1]
           ? parseInt(parts[1], 10)
           : Math.min(start + maxChunk - 1, totalSize - 1);
@@ -159,9 +167,7 @@ async function serveCachedVaultMedia(cachedResponse, request, parsedInfo) {
           },
         });
       }
-    } catch {
-      // Fallback to full response below if range slicing fails
-    }
+    } catch {}
   }
 
   const body = await cachedResponse.clone().blob();
@@ -251,35 +257,13 @@ self.addEventListener('message', (event) => {
     return;
   }
 
-  if (data.type === 'CACHE_VAULT_ITEM' && data.fileId) {
-    const parsed = parseVaultStreamUrl(
-      data.url || `/api/drive/stream/${encodeURIComponent(data.fileId)}`
-    );
+  if (data.type === 'CACHE_VAULT_ITEM' && data.fileId && data.url) {
+    const parsed = parseVaultStreamUrl(data.url);
     if (parsed) {
-      event.waitUntil(cacheFullVaultStream(parsed.canonicalUrl, parsed.fileId));
+      event.waitUntil(
+        cacheFullVaultStream(data.url, parsed.canonicalUrl, parsed.fileId)
+      );
     }
-    return;
-  }
-
-  if (data.type === 'CACHE_VAULT_BATCH' && Array.isArray(data.items)) {
-    event.waitUntil(
-      (async () => {
-        for (const item of data.items.slice(0, 30)) {
-          if (!item || !item.fileId) continue;
-          const parsed = parseVaultStreamUrl(
-            item.url || `/api/drive/stream/${encodeURIComponent(item.fileId)}`
-          );
-          if (parsed) {
-            await cacheFullVaultStream(parsed.canonicalUrl, parsed.fileId);
-          }
-        }
-        const cachedIds = await listCachedVaultFileIds();
-        await broadcastToClients({
-          type: 'CACHED_VAULT_IDS_LIST',
-          cachedIds,
-        });
-      })()
-    );
     return;
   }
 
@@ -287,10 +271,11 @@ self.addEventListener('message', (event) => {
     event.waitUntil(
       (async () => {
         const cache = await caches.open(VAULT_MEDIA_CACHE);
-        const canonicalUrl = `${self.location.origin}/api/drive/stream/${encodeURIComponent(
+        const base = `${self.location.origin}/api/drive/stream/${encodeURIComponent(
           data.fileId
         )}`;
-        await cache.delete(canonicalUrl);
+        await cache.delete(base);
+        await cache.delete(`${base}?thumb=1`);
         const cachedIds = await listCachedVaultFileIds();
         await broadcastToClients({
           type: 'CACHED_VAULT_IDS_LIST',
@@ -307,16 +292,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // 1. Vault Media Stream Endpoint (/api/drive/stream/:fileId)
-  // - For Byte-Range (<video>) requests when online: stream directly from server (HTTP 206) without
-  //   blocking on full-file ArrayBuffer allocations in the Service Worker.
-  // - For photos/small files or when offline: serve from VAULT_MEDIA_CACHE with 206 range synthesis fallback.
   const vaultParsed = parseVaultStreamUrl(request.url);
   if (vaultParsed) {
     const hasRange = Boolean(request.headers.get('range'));
     const isVideoReq = request.destination === 'video' || hasRange;
-    // When online, let the browser's native C++ media player handle HTTP 206 Byte-Range
-    // video requests directly without Service Worker buffering or interception.
     if (isVideoReq && self.navigator && self.navigator.onLine !== false) {
       return;
     }
@@ -327,7 +306,7 @@ self.addEventListener('fetch', (event) => {
 
         if (!hasRange) {
           const cached = await cache.match(vaultParsed.canonicalUrl);
-          if (cached && cached.status === 200) {
+          if (cached && isCacheableMediaResponse(cached)) {
             return serveCachedVaultMedia(cached, request, vaultParsed);
           }
         }
@@ -335,31 +314,31 @@ self.addEventListener('fetch', (event) => {
         try {
           const networkResponse = await fetch(request);
 
-          if (!hasRange && networkResponse.ok && networkResponse.status === 200) {
+          if (!hasRange && isCacheableMediaResponse(networkResponse)) {
             const contentLength = Number(
               networkResponse.headers.get('content-length') || 0
             );
-            // Only auto-cache responses <= 15MB in Service Worker storage
             if (contentLength >= 0 && contentLength <= 15 * 1024 * 1024) {
               await cache.put(
                 vaultParsed.canonicalUrl,
                 networkResponse.clone()
               );
-              listCachedVaultFileIds().then((cachedIds) => {
-                broadcastToClients({
-                  type: 'VAULT_MEDIA_CACHED',
-                  fileId: vaultParsed.fileId,
-                  cachedIds,
+              if (!vaultParsed.isThumb) {
+                listCachedVaultFileIds().then((cachedIds) => {
+                  broadcastToClients({
+                    type: 'VAULT_MEDIA_CACHED',
+                    fileId: vaultParsed.fileId,
+                    cachedIds,
+                  });
                 });
-              });
+              }
             }
           }
 
           return networkResponse;
         } catch {
-          // Offline fallback: synthesize 200 or 206 Range from cached copy
           const fallbackCached = await cache.match(vaultParsed.canonicalUrl);
-          if (fallbackCached) {
+          if (fallbackCached && isCacheableMediaResponse(fallbackCached)) {
             return serveCachedVaultMedia(fallbackCached, request, vaultParsed);
           }
           return new Response(
@@ -378,7 +357,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Google Fonts -> Cache-First
   if (
     url.hostname === 'fonts.googleapis.com' ||
     url.hostname === 'fonts.gstatic.com'
@@ -402,7 +380,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Skip Firebase / Google APIs / hot-update requests so Firestore & Auth manage their own transport
   if (
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
@@ -412,7 +389,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. HTML Navigation Requests -> Network-First with App Shell Fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
@@ -439,7 +415,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 4. Same-Origin Static Assets (JS, CSS, SVG, PNG, fonts, Vite modules) -> Network-First with Offline Cache Fallback
   event.respondWith(
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
@@ -451,9 +426,7 @@ self.addEventListener('fetch', (event) => {
         return networkRes;
       } catch {
         const cached = await cache.match(request);
-        if (cached) {
-          return cached;
-        }
+        if (cached) return cached;
         return Response.error();
       }
     })()

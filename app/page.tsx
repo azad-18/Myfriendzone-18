@@ -60,6 +60,7 @@ import {
   auth,
   db,
   googleProvider,
+  googleSelectAccountProvider,
   OperationType,
   handleFirestoreError,
 } from '../lib/firebase';
@@ -82,10 +83,6 @@ export interface FriendRequestRecord {
   requested_by: string;
   created_at?: Timestamp | null;
 }
-
-// Pre-Configured Telegram Private Channel Storage Credentials (fallback defaults)
-const DEFAULT_TELEGRAM_BOT_TOKEN = '9261614433:AAG54MUZy5DsVV5IgrFGKuriBuAyKbUiduU';
-const DEFAULT_TELEGRAM_CHAT_ID = '-1004487494665';
 
 export interface MediaFileRecord {
   id: string;
@@ -411,201 +408,106 @@ async function compressPhotoOver2MbToWebP(file: File): Promise<File> {
   });
 }
 
-function extractTelegramBotApiResult(result: any): {
-  fileId: string;
-  messageId: number;
-} | null {
-  if (!result) return null;
-  const messageId = Number(result.message_id || 0);
-  let fileId = '';
-  if (result.document?.file_id) {
-    fileId = String(result.document.file_id);
-  } else if (result.video?.file_id) {
-    fileId = String(result.video.file_id);
-  } else if (Array.isArray(result.photo) && result.photo.length > 0) {
-    fileId = String(result.photo[result.photo.length - 1]?.file_id || '');
-  } else if (result.animation?.file_id) {
-    fileId = String(result.animation.file_id);
-  } else if (result.audio?.file_id) {
-    fileId = String(result.audio.file_id);
+async function getVaultAuthToken(): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Authentication required');
   }
-  if (!fileId) return null;
-  return {
-    fileId: fileId.replace(/[^a-zA-Z0-9_-]/g, '_'),
-    messageId,
-  };
+  return await user.getIdToken();
 }
 
-// High-Speed Telegram Private Channel Upload:
-// - Files <= 50MB: Direct browser XMLHttpRequest to Telegram Bot API (sendPhoto / sendVideo / sendDocument)
-//   with automatic fallback to backend /api/telegram/upload
-// - Files > 50MB (up to 2GB): Streams to backend /api/telegram/upload which uses GramJS MTProto parallel workers
+// Authenticated Telegram Private Channel Upload (Server-Side Proxy Only — Zero Browser Secrets):
+// - Files <= 8MB: Single authenticated PUT /api/telegram/upload
+// - Files > 8MB (up to 2GB): 4x Parallel 8MB Positional Chunks -> POST /api/telegram/upload-complete
 async function uploadBlobToTelegramChannel(params: {
   blob: Blob;
   fileName: string;
   mimeType: string;
   caption?: string;
-  botToken?: string;
-  chatId?: string;
   onProgress?: (uploadedBytes: number, pct: number) => void;
   registerXhr?: (xhr: XMLHttpRequest | null) => void;
-}): Promise<{ fileId: string; messageId: number }> {
-  const {
-    blob,
-    fileName,
-    mimeType,
-    caption,
-    botToken = DEFAULT_TELEGRAM_BOT_TOKEN,
-    chatId = DEFAULT_TELEGRAM_CHAT_ID,
-    onProgress,
-    registerXhr,
-  } = params;
+}): Promise<{ fileId: string; messageId: number; streamSig?: string }> {
+  const { blob, fileName, mimeType, caption, onProgress, registerXhr } = params;
   const safeMime = mimeType || blob.type || 'application/octet-stream';
   const safeName = defaultExtensionForMime(safeMime, fileName || 'vault-media');
   const totalBytes = Math.max(1, blob.size);
-  const FIFTY_MB = 50 * 1024 * 1024;
-
-  // Helper to upload directly to Telegram Bot API (<50MB) via XMLHttpRequest
-  const tryDirectBotApi = (
-    method: 'sendPhoto' | 'sendVideo' | 'sendDocument',
-    fieldName: 'photo' | 'video' | 'document'
-  ) =>
-    new Promise<{ fileId: string; messageId: number }>((resolve, reject) => {
-      const form = new FormData();
-      form.append('chat_id', chatId);
-      if (caption) {
-        form.append('caption', caption.slice(0, 1024));
-      }
-      if (method === 'sendVideo') {
-        form.append('supports_streaming', 'true');
-      }
-      form.append(fieldName, blob, safeName);
-
-      const xhr = new XMLHttpRequest();
-      registerXhr?.(xhr);
-      xhr.open(
-        'POST',
-        `https://api.telegram.org/bot${botToken}/${method}`,
-        true
-      );
-
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable) {
-          const pct = Math.min(
-            99,
-            Math.max(1, Math.round((evt.loaded / totalBytes) * 99))
-          );
-          onProgress?.(evt.loaded, pct);
-        }
-      };
-
-      xhr.onload = () => {
-        registerXhr?.(null);
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            const parsed = JSON.parse(xhr.responseText || '{}') as {
-              ok?: boolean;
-              result?: any;
-              description?: string;
-            };
-            const extracted = extractTelegramBotApiResult(parsed?.result);
-            if (parsed?.ok && extracted) {
-              resolve(extracted);
-              return;
-            }
-            reject(
-              new Error(parsed?.description || `Telegram ${method} rejected`)
-            );
-            return;
-          } catch {
-            // fall through
-          }
-        }
-        reject(new Error(`Telegram ${method} failed (${xhr.status})`));
-      };
-
-      xhr.onerror = () => {
-        registerXhr?.(null);
-        reject(new Error('DIRECT_TELEGRAM_NETWORK_ERROR'));
-      };
-
-      xhr.onabort = () => {
-        registerXhr?.(null);
-        reject(new Error('UPLOAD_ABORTED_BY_USER'));
-      };
-
-      xhr.send(form);
-    });
-
   const EIGHT_MB = 8 * 1024 * 1024;
+  const authToken = await getVaultAuthToken();
 
-  // Helper to upload files <= 8MB in a single PUT /api/telegram/upload
+  // Helper to upload files <= 8MB in a single authenticated PUT /api/telegram/upload
   const uploadViaSinglePut = () =>
-    new Promise<{ fileId: string; messageId: number }>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      registerXhr?.(xhr);
-      const url = `/api/telegram/upload?name=${encodeURIComponent(
-        safeName
-      )}&mime=${encodeURIComponent(safeMime)}&caption=${encodeURIComponent(
-        caption || safeName
-      )}`;
-      xhr.open('PUT', url, true);
-      xhr.setRequestHeader('Content-Type', safeMime);
+    new Promise<{ fileId: string; messageId: number; streamSig?: string }>(
+      (resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        registerXhr?.(xhr);
+        const url = `/api/telegram/upload?name=${encodeURIComponent(
+          safeName
+        )}&mime=${encodeURIComponent(safeMime)}&caption=${encodeURIComponent(
+          caption || safeName
+        )}`;
+        xhr.open('PUT', url, true);
+        xhr.setRequestHeader('Content-Type', safeMime);
+        xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
 
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable) {
-          const pct = Math.min(
-            99,
-            Math.max(1, Math.round((evt.loaded / totalBytes) * 99))
-          );
-          onProgress?.(evt.loaded, pct);
-        }
-      };
-
-      xhr.onload = () => {
-        registerXhr?.(null);
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            const parsed = JSON.parse(xhr.responseText || '{}') as {
-              ok?: boolean;
-              file_id?: string;
-              message_id?: number;
-              error?: string;
-            };
-            const msgId = Number(parsed?.message_id || 0);
-            if (parsed?.file_id && msgId > 0) {
-              resolve({
-                fileId: String(parsed.file_id).replace(/[^a-zA-Z0-9_-]/g, '_'),
-                messageId: msgId,
-              });
-              return;
-            }
-          } catch {
-            // fall through
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            const pct = Math.min(
+              99,
+              Math.max(1, Math.round((evt.loaded / totalBytes) * 99))
+            );
+            onProgress?.(evt.loaded, pct);
           }
-        }
-        reject(new Error(`SINGLE_PUT_FAILED_${xhr.status}`));
-      };
+        };
 
-      xhr.onerror = () => {
-        registerXhr?.(null);
-        reject(new Error('Network error during Telegram upload'));
-      };
+        xhr.onload = () => {
+          registerXhr?.(null);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}') as {
+                ok?: boolean;
+                file_id?: string;
+                message_id?: number;
+                stream_sig?: string;
+                error?: string;
+              };
+              const msgId = Number(parsed?.message_id || 0);
+              if (parsed?.file_id && msgId > 0) {
+                resolve({
+                  fileId: String(parsed.file_id).replace(/[^a-zA-Z0-9_-]/g, '_'),
+                  messageId: msgId,
+                  streamSig: parsed.stream_sig,
+                });
+                return;
+              }
+            } catch {}
+          }
+          let errMsg = `Upload failed (${xhr.status})`;
+          try {
+            const parsedErr = JSON.parse(xhr.responseText || '{}');
+            if (parsedErr?.error) errMsg = String(parsedErr.error);
+          } catch {}
+          reject(new Error(errMsg));
+        };
 
-      xhr.onabort = () => {
-        registerXhr?.(null);
-        reject(new Error('UPLOAD_ABORTED_BY_USER'));
-      };
+        xhr.onerror = () => {
+          registerXhr?.(null);
+          reject(new Error('Network error during vault upload'));
+        };
 
-      xhr.send(blob);
-    });
+        xhr.onabort = () => {
+          registerXhr?.(null);
+          reject(new Error('UPLOAD_ABORTED_BY_USER'));
+        };
+
+        xhr.send(blob);
+      }
+    );
 
   // Helper to upload large videos/files (>8MB up to 2GB) using 4x Parallel 8MB Positional Chunks
-  // Completely bypasses Cloud Run's 32MB HTTP request body limit (413 Payload Too Large)
-  // and saturates network bandwidth with 4 concurrent streams!
   const uploadViaParallelChunks = async (): Promise<{
     fileId: string;
     messageId: number;
+    streamSig?: string;
   }> => {
     const sessionId = `tgfast_${Date.now()}_${Math.random()
       .toString(36)
@@ -627,7 +529,6 @@ async function uploadBlobToTelegramChannel(params: {
     const activeChunkXhrs = new Set<XMLHttpRequest>();
     let abortedByUser = false;
 
-    // Expose a composite abort controller via registerXhr so the Cancel button aborts all 4 parallel streams
     const proxyXhr = {
       abort: () => {
         abortedByUser = true;
@@ -660,6 +561,7 @@ async function uploadBlobToTelegramChannel(params: {
           throw new Error('UPLOAD_ABORTED_BY_USER');
         }
         try {
+          const freshToken = await getVaultAuthToken();
           await new Promise<void>((resolve, reject) => {
             const xhr = new XMLHttpRequest();
             activeChunkXhrs.add(xhr);
@@ -671,6 +573,7 @@ async function uploadBlobToTelegramChannel(params: {
               true
             );
             xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.setRequestHeader('Authorization', `Bearer ${freshToken}`);
 
             xhr.upload.onprogress = (evt) => {
               if (evt.lengthComputable) {
@@ -686,7 +589,9 @@ async function uploadBlobToTelegramChannel(params: {
                 reportTotalProgress();
                 resolve();
               } else {
-                reject(new Error(`Chunk ${chunkInfo.index} failed (${xhr.status})`));
+                reject(
+                  new Error(`Chunk ${chunkInfo.index} failed (${xhr.status})`)
+                );
               }
             };
 
@@ -732,9 +637,13 @@ async function uploadBlobToTelegramChannel(params: {
 
       await Promise.all(workers);
 
+      const finalToken = await getVaultAuthToken();
       const completeRes = await fetch('/api/telegram/upload-complete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${finalToken}`,
+        },
         body: JSON.stringify({
           id: sessionId,
           name: safeName,
@@ -745,8 +654,10 @@ async function uploadBlobToTelegramChannel(params: {
       });
 
       if (!completeRes.ok) {
+        const errData = await completeRes.json().catch(() => ({}));
         throw new Error(
-          `Telegram chunk finalize failed (${completeRes.status})`
+          errData?.error ||
+            `Telegram chunk finalize failed (${completeRes.status})`
         );
       }
 
@@ -754,6 +665,7 @@ async function uploadBlobToTelegramChannel(params: {
         ok?: boolean;
         file_id?: string;
         message_id?: number;
+        stream_sig?: string;
       };
       registerXhr?.(null);
 
@@ -763,19 +675,17 @@ async function uploadBlobToTelegramChannel(params: {
           '_'
         ),
         messageId: Number(parsed?.message_id || 1),
+        streamSig: parsed?.stream_sig,
       };
     } finally {
       registerXhr?.(null);
     }
   };
 
-  // For files > 8MB (like 75MB+ videos), immediately use 4x Parallel 8MB Positional Chunked Upload
-  // so we never trigger Cloud Run's 32MB 413 Payload Too Large limit and get 4x parallel speed!
   if (blob.size > EIGHT_MB) {
     return await uploadViaParallelChunks();
   }
 
-  // For files <= 8MB, use single-hop PUT with automatic fallback to parallel chunks or direct Bot API
   try {
     return await uploadViaSinglePut();
   } catch (tunnelErr) {
@@ -785,33 +695,7 @@ async function uploadBlobToTelegramChannel(params: {
     ) {
       throw tunnelErr;
     }
-    try {
-      return await uploadViaParallelChunks();
-    } catch {
-      if (blob.size <= FIFTY_MB) {
-        const isPhoto =
-          safeMime.startsWith('image/') &&
-          !safeMime.includes('gif') &&
-          blob.size <= 10 * 1024 * 1024;
-        const isVideo = safeMime.startsWith('video/');
-        if (isPhoto) {
-          try {
-            return await tryDirectBotApi('sendPhoto', 'photo');
-          } catch {
-            return await tryDirectBotApi('sendDocument', 'document');
-          }
-        }
-        if (isVideo) {
-          try {
-            return await tryDirectBotApi('sendVideo', 'video');
-          } catch {
-            return await tryDirectBotApi('sendDocument', 'document');
-          }
-        }
-        return await tryDirectBotApi('sendDocument', 'document');
-      }
-      throw tunnelErr;
-    }
+    return await uploadViaParallelChunks();
   }
 }
 
@@ -924,10 +808,11 @@ export default function MyFriendZoneVaultPage() {
   // Uploader Filter ('all' or specific member's lowercase email)
   const [selectedUploaderEmail, setSelectedUploaderEmail] = useState<string>('all');
 
-  // Firestore Live Data
+  // Firestore Live Data + Telegram Private Channel Feed
   const [allowedUsers, setAllowedUsers] = useState<AllowedUserRecord[]>([]);
   const [friendRequests, setFriendRequests] = useState<FriendRequestRecord[]>([]);
   const [groupFiles, setGroupFiles] = useState<MediaFileRecord[]>([]);
+  const [channelFeedFiles, setChannelFeedFiles] = useState<MediaFileRecord[]>([]);
   const [sharedWithMeFiles, setSharedWithMeFiles] = useState<MediaFileRecord[]>([]);
   const [myPersonalFiles, setMyPersonalFiles] = useState<MediaFileRecord[]>([]);
   const [adminAllPersonalFiles, setAdminAllPersonalFiles] = useState<
@@ -944,18 +829,29 @@ export default function MyFriendZoneVaultPage() {
   >({});
   const [dataLoading, setDataLoading] = useState<boolean>(true);
 
-  // Telegram Storage Engine Status
+  // Telegram Storage Engine Status (Boolean flags only — zero credentials in client state)
   const [driveStatus, setDriveStatus] = useState<{
     driveConfigured: boolean;
     mode: string;
-    botToken: string;
-    chatId: string;
   }>({
     driveConfigured: true,
     mode: 'telegram_private_channel',
-    botToken: DEFAULT_TELEGRAM_BOT_TOKEN,
-    chatId: DEFAULT_TELEGRAM_CHAT_ID,
   });
+
+  // Short-lived per-file HMAC media stream tokens minted by backend after Firestore/whitelist auth
+  const [mediaStreamTokens, setMediaStreamTokens] = useState<
+    Record<string, string>
+  >({});
+  // Per-thumbnail retry counter & failed status so failed images auto-retry cleanly
+  const [thumbRetryCounts, setThumbRetryCounts] = useState<
+    Record<string, number>
+  >({});
+  const [thumbFailedIds, setThumbFailedIds] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [videoThumbImgFailedIds, setVideoThumbImgFailedIds] = useState<
+    Record<string, boolean>
+  >({});
 
   // Modals / Bottom Sheets State
   const [isUploadModalOpen, setIsUploadModalOpen] = useState<boolean>(false);
@@ -1079,8 +975,6 @@ export default function MyFriendZoneVaultPage() {
           mimeType:
             optimizedFile.type || rawFile.type || 'application/octet-stream',
           caption: defaultCaption,
-          botToken: driveStatus.botToken,
-          chatId: driveStatus.chatId,
           onProgress: (bytes, pct) => {
             entry.progress = pct;
             entry.uploadedBytes = bytes;
@@ -1090,6 +984,12 @@ export default function MyFriendZoneVaultPage() {
             entry.onProgressListener?.(bytes, pct);
           },
         });
+
+        if (uploaded.streamSig) {
+          const fid = uploaded.fileId;
+          const sig = uploaded.streamSig;
+          setMediaStreamTokens((prev) => ({ ...prev, [fid]: sig }));
+        }
 
         entry.progress = 100;
         entry.uploadedBytes = optimizedFile.size;
@@ -1107,7 +1007,7 @@ export default function MyFriendZoneVaultPage() {
 
       preUploadCacheRef.current.set(rawFile, entry);
     });
-  }, [stagedFiles, driveStatus.botToken, driveStatus.chatId]);
+  }, [stagedFiles]);
 
   // Edit File Sharing Modal State
   const [editTitle, setEditTitle] = useState<string>('');
@@ -1132,17 +1032,45 @@ export default function MyFriendZoneVaultPage() {
     [localBlobUrls, swCachedIds]
   );
 
+  // Build an authorized media URL using local Blob cache or scoped HMAC token (?sig=...)
+  const buildAuthorizedMediaUrl = React.useCallback(
+    (
+      file: MediaFileRecord,
+      opts?: { thumb?: boolean; download?: boolean; retry?: number }
+    ): string => {
+      const targetId = file.file_id || file.drive_file_id;
+      const localUrl =
+        localBlobUrls[targetId] || localBlobUrls[file.drive_file_id];
+      if (localUrl && !opts?.thumb) {
+        return localUrl;
+      }
+      if (localUrl && opts?.thumb && getMediaCategory(file.mime_type, file.title) === 'image') {
+        return localUrl;
+      }
+      const sig =
+        mediaStreamTokens[targetId] || mediaStreamTokens[file.drive_file_id];
+      if (!sig) return '';
+      const params = new URLSearchParams();
+      params.set('sig', sig);
+      params.set('name', file.title);
+      if (opts?.thumb) params.set('thumb', '1');
+      if (opts?.download) params.set('download', 'true');
+      if (opts?.retry && opts.retry > 0) params.set('r', String(opts.retry));
+      return `/api/drive/stream/${encodeURIComponent(targetId)}?${params.toString()}`;
+    },
+    [localBlobUrls, mediaStreamTokens]
+  );
+
   // Proactively cache a vault item (image/video/doc) in both Service Worker Cache & IndexedDB for offline playback
   const cacheVaultItemForOffline = React.useCallback(
     async (file: MediaFileRecord, showNotification = false) => {
-      const driveFileId = file?.drive_file_id;
+      const driveFileId = file?.file_id || file?.drive_file_id;
       if (!driveFileId) return;
 
-      const streamUrl = `/api/drive/stream/${encodeURIComponent(
-        driveFileId
-      )}?name=${encodeURIComponent(file.title)}`;
+      const streamUrl = buildAuthorizedMediaUrl(file);
+      if (!streamUrl || streamUrl.startsWith('blob:')) return;
 
-      // 1. Ask Service Worker to cache canonical /api/drive/stream/:fileId (supports 206 Range video playback)
+      // 1. Ask Service Worker to cache canonical /api/drive/stream/:fileId using the authorized signed URL
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.ready
           .then((reg) => {
@@ -1361,22 +1289,6 @@ export default function MyFriendZoneVaultPage() {
         .catch(() => {});
     }
 
-    fetch('/api/telegram/status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data) {
-          setDriveStatus({
-            driveConfigured: true,
-            mode: data.mode || 'telegram_private_channel',
-            botToken: data.botToken || DEFAULT_TELEGRAM_BOT_TOKEN,
-            chatId: data.chatId || DEFAULT_TELEGRAM_CHAT_ID,
-          });
-        }
-      })
-      .catch(() => {
-        // Keep pre-configured Telegram defaults
-      });
-
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -1422,7 +1334,7 @@ export default function MyFriendZoneVaultPage() {
     favoritesByFileId,
   ]);
 
-  // 1. Firebase Auth & Whitelist Verification Flow (with Offline Cached Session Support)
+  // 1. Firebase Auth & Whitelist Verification Flow (Persistent Login + Instant 0ms Session Restore)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user || !user.email) {
@@ -1432,23 +1344,23 @@ export default function MyFriendZoneVaultPage() {
         return;
       }
 
-      setAuthChecking(true);
       const normalizedEmail = user.email.trim().toLowerCase();
+      const cachedWhitelistedEmail =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('mfz_whitelisted_email')
+          : null;
+      const wasPreviouslyVerified =
+        normalizedEmail === ADMIN_EMAIL ||
+        cachedWhitelistedEmail === normalizedEmail;
 
-      // Verify the user's ID token is valid before making Firestore queries when online.
-      // If a cached >1hr token expired and cannot be refreshed, sign out cleanly so the user can sign in fresh.
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
-          await user.getIdToken();
-        } catch {
-          try {
-            await signOut(auth);
-          } catch {}
-          setCurrentUser(null);
-          setIsWhitelisted(false);
-          setAuthChecking(false);
-          return;
-        }
+      // Instant 0ms auto-login for returning whitelisted friends so they never wait on a loading screen
+      if (wasPreviouslyVerified) {
+        setCurrentUser(user);
+        setIsWhitelisted(true);
+        setAccessDeniedEmail(null);
+        setAuthChecking(false);
+      } else {
+        setAuthChecking(true);
       }
 
       const whitelistDocRef = doc(db, 'allowed_users', normalizedEmail);
@@ -1485,44 +1397,41 @@ export default function MyFriendZoneVaultPage() {
           return;
         }
 
-        // Not in allowed_users -> keep auth session active so user can tap "Request Access" on the prevention screen
-        const fallbackName = (
-          user.displayName ||
-          normalizedEmail.split('@')[0] ||
-          'Friend'
-        )
-          .trim()
-          .slice(0, 100);
-        setCurrentUser(null);
-        setIsWhitelisted(false);
-        setAccessDeniedEmail(normalizedEmail);
-        setAccessDeniedName(fallbackName);
+        // Only revoke cached access if we received an authoritative non-cached response that the user is not in allowed_users
+        if (!snap.metadata.fromCache) {
+          try {
+            if (cachedWhitelistedEmail === normalizedEmail) {
+              window.localStorage.removeItem('mfz_whitelisted_email');
+            }
+          } catch {}
 
-        try {
-          const reqSnap = await getDoc(doc(db, 'friend_requests', normalizedEmail));
-          setAccessRequestPending(reqSnap.exists());
-        } catch {
-          setAccessRequestPending(false);
+          const fallbackName = (
+            user.displayName ||
+            normalizedEmail.split('@')[0] ||
+            'Friend'
+          )
+            .trim()
+            .slice(0, 100);
+          setCurrentUser(null);
+          setIsWhitelisted(false);
+          setAccessDeniedEmail(normalizedEmail);
+          setAccessDeniedName(fallbackName);
+
+          try {
+            const reqSnap = await getDoc(
+              doc(db, 'friend_requests', normalizedEmail)
+            );
+            setAccessRequestPending(reqSnap.exists());
+          } catch {
+            setAccessRequestPending(false);
+          }
         }
 
         setAuthChecking(false);
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const isDeviceOffline =
-          (typeof navigator !== 'undefined' && !navigator.onLine) ||
-          errMsg.includes('client is offline');
-
-        // Offline fallback: only if genuinely offline and previously verified on this device
-        const cachedWhitelistedEmail =
-          typeof window !== 'undefined'
-            ? window.localStorage.getItem('mfz_whitelisted_email')
-            : null;
-        if (
-          isDeviceOffline &&
-          auth.currentUser &&
-          (normalizedEmail === ADMIN_EMAIL ||
-            cachedWhitelistedEmail === normalizedEmail)
-        ) {
+      } catch {
+        // Never sign out on transient mobile network or token refresh errors!
+        // If previously verified on this device, keep the user logged in.
+        if (wasPreviouslyVerified) {
           setCurrentUser(user);
           setIsWhitelisted(true);
           setAccessDeniedEmail(null);
@@ -1530,11 +1439,6 @@ export default function MyFriendZoneVaultPage() {
           return;
         }
 
-        try {
-          await signOut(auth);
-        } catch {}
-        setCurrentUser(null);
-        setIsWhitelisted(false);
         setAuthChecking(false);
       }
     });
@@ -1595,15 +1499,78 @@ export default function MyFriendZoneVaultPage() {
     const myEmail = currentUser.email.trim().toLowerCase();
     const isAdminUser = myEmail === ADMIN_EMAIL;
 
+    // Fetch authenticated storage status & Telegram channel feed (with freshly minted stream tokens)
+    void (async () => {
+      try {
+        const idToken = await currentUser.getIdToken();
+        const authHeaders = { Authorization: `Bearer ${idToken}` };
+
+        fetch('/api/telegram/status', { headers: authHeaders })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data) {
+              setDriveStatus({
+                driveConfigured: Boolean(data.driveConfigured),
+                mode: data.mode || 'telegram_private_channel',
+              });
+            }
+          })
+          .catch(() => {});
+
+        const feedRes = await fetch('/api/telegram/channel-feed', {
+          headers: authHeaders,
+        });
+        if (!feedRes.ok) return;
+        const data = await feedRes.json();
+        if (data?.ok && Array.isArray(data.items)) {
+          const feedTokens: Record<string, string> = {};
+          const mapped: MediaFileRecord[] = data.items.map((raw: any) => {
+            const fid = String(raw.file_id || raw.drive_file_id || '');
+            const did = String(raw.drive_file_id || raw.file_id || '');
+            if (raw.stream_sig) {
+              if (fid) feedTokens[fid] = String(raw.stream_sig);
+              if (did) feedTokens[did] = String(raw.stream_sig);
+            }
+            return {
+              id: String(raw.id || `tgchan_${raw.message_id}`),
+              title: String(raw.title || 'Untitled Media'),
+              drive_file_id: did,
+              file_id: fid,
+              message_id: Number(raw.message_id || 0),
+              mime_type: String(raw.mime_type || 'application/octet-stream'),
+              size_bytes: Number(raw.size_bytes || 0),
+              uploader_email: String(
+                raw.uploader_email || ADMIN_EMAIL
+              ).toLowerCase(),
+              uploader_name: String(raw.uploader_name || 'Azad'),
+              visibility: 'group',
+              shared_with: [],
+              created_at: raw.created_at_ms
+                ? Timestamp.fromMillis(Number(raw.created_at_ms))
+                : null,
+            };
+          });
+          if (Object.keys(feedTokens).length > 0) {
+            setMediaStreamTokens((prev) => ({ ...prev, ...feedTokens }));
+          }
+          setChannelFeedFiles(mapped);
+          setDataLoading(false);
+        }
+      } catch {}
+    })();
+
     const onListenerError = (err: unknown, path: string) => {
       if (!auth.currentUser) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (
         msg.includes('token-service-api') ||
         msg.includes('user-token-expired') ||
-        msg.includes('Fetching auth token failed')
+        msg.includes('Fetching auth token failed') ||
+        msg.includes('network-request-failed') ||
+        msg.includes('unavailable')
       ) {
-        signOut(auth).catch(() => {});
+        // Keep the user logged in using local cache while token/network recovers
+        setDataLoading(false);
         return;
       }
       handleFirestoreError(err, OperationType.LIST, path);
@@ -1868,12 +1835,53 @@ export default function MyFriendZoneVaultPage() {
     };
   }, [currentUser, isWhitelisted]);
 
-  // Group Gallery Files with Instant 0-Second Optimistic Drops prepended
+  // Group Gallery Files with Instant 0-Second Optimistic Drops + Telegram Channel Feed merged & deduplicated
   const groupGalleryFilesWithOptimistic = useMemo(() => {
     const optGroup = optimisticFiles.filter((f) => f.visibility === 'group');
-    if (optGroup.length === 0) return groupFiles;
-    return [...optGroup, ...groupFiles];
-  }, [optimisticFiles, groupFiles]);
+    const seenMessageIds = new Set<number>();
+    const seenFileIds = new Set<string>();
+
+    // Track message_ids and file_ids already present in Firestore (Group or Personal) or Optimistic drops
+    const recordSeen = (f: MediaFileRecord) => {
+      if (f.message_id && f.message_id > 1) seenMessageIds.add(f.message_id);
+      if (f.file_id) seenFileIds.add(f.file_id);
+      if (f.drive_file_id) seenFileIds.add(f.drive_file_id);
+      const m1 = f.file_id?.match(/^tgmsg_(\d+)_/);
+      if (m1) seenMessageIds.add(Number(m1[1]));
+      const m2 = f.drive_file_id?.match(/^tgmsg_(\d+)_/);
+      if (m2) seenMessageIds.add(Number(m2[1]));
+    };
+
+    for (const f of optGroup) recordSeen(f);
+    for (const f of groupFiles) recordSeen(f);
+    for (const f of adminAllPersonalFiles) recordSeen(f);
+    for (const f of sharedWithMeFiles) recordSeen(f);
+    for (const f of myPersonalFiles) recordSeen(f);
+
+    const extraFromChannel = channelFeedFiles.filter((cf) => {
+      if (cf.message_id && cf.message_id > 1 && seenMessageIds.has(cf.message_id)) {
+        return false;
+      }
+      if (cf.file_id && seenFileIds.has(cf.file_id)) return false;
+      if (cf.drive_file_id && seenFileIds.has(cf.drive_file_id)) return false;
+      return true;
+    });
+
+    const combined = [...groupFiles, ...extraFromChannel].sort(
+      (a, b) =>
+        (b.created_at?.toMillis?.() || 0) - (a.created_at?.toMillis?.() || 0)
+    );
+
+    if (optGroup.length === 0) return combined;
+    return [...optGroup, ...combined];
+  }, [
+    optimisticFiles,
+    groupFiles,
+    channelFeedFiles,
+    adminAllPersonalFiles,
+    sharedWithMeFiles,
+    myPersonalFiles,
+  ]);
 
   // Personal Gallery Files:
   // - Admin: sees ALL personal shared files across all users for platform safety moderation.
@@ -2071,54 +2079,85 @@ export default function MyFriendZoneVaultPage() {
       .length;
   }, [allAccessibleFiles, isFileCachedOffline]);
 
-  // Automatically warm Service Worker & IndexedDB cache for visible gallery images & small clips while online
+  // Mint & periodically refresh short-lived per-file signed stream tokens for all accessible Firestore & channel files
+  const lastAuthorizedKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!isOnline || displayedGalleryFiles.length === 0) return;
+    if (!isOnline || !currentUser || !isWhitelisted || allAccessibleFiles.length === 0) {
+      return;
+    }
 
-    const batchForSw = displayedGalleryFiles
-      .filter((f) => f.drive_file_id && f.size_bytes <= 15 * 1024 * 1024)
-      .slice(0, 16)
-      .map((f) => ({
-        fileId: f.drive_file_id,
-        url: `/api/drive/stream/${encodeURIComponent(
-          f.drive_file_id
-        )}?name=${encodeURIComponent(f.title)}`,
-      }));
+    let cancelled = false;
+    let retryTimer: number | null = null;
 
-    if (
-      batchForSw.length > 0 &&
-      typeof navigator !== 'undefined' &&
-      'serviceWorker' in navigator
-    ) {
-      navigator.serviceWorker.ready
-        .then((reg) => {
-          reg.active?.postMessage({
-            type: 'CACHE_VAULT_BATCH',
-            items: batchForSw,
-          });
+    const requestMediaTokens = async (forceRefresh = false) => {
+      const needed = allAccessibleFiles
+        .filter((f) => {
+          if (f.isOptimistic) return false;
+          const fid = f.file_id || f.drive_file_id;
+          if (!fid || fid.startsWith('opt_')) return false;
+          return forceRefresh || !mediaStreamTokens[fid];
         })
-        .catch(() => {});
-    }
+        .slice(0, 100);
 
-    // Also warm the first 8 visible uncached small media items (<= 15MB) into IndexedDB so blob URLs work offline immediately
-    const uncachedVisible = displayedGalleryFiles
-      .filter(
-        (f) =>
-          f.drive_file_id &&
-          !localBlobUrls[f.drive_file_id] &&
-          f.size_bytes <= 15 * 1024 * 1024
-      )
-      .slice(0, 8);
+      if (needed.length === 0) return;
+      const batchKey = needed.map((f) => `${f.id}:${f.file_id || f.drive_file_id}`).join(',');
+      if (!forceRefresh && batchKey === lastAuthorizedKeyRef.current) return;
 
-    for (const file of uncachedVisible) {
-      void cacheVaultItemForOffline(file, false);
-    }
-  }, [
-    isOnline,
-    displayedGalleryFiles,
-    localBlobUrls,
-    cacheVaultItemForOffline,
-  ]);
+      try {
+        const idToken = await currentUser.getIdToken();
+        const res = await fetch('/api/telegram/authorize-media', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            items: needed.map((f) => ({
+              fileId: f.file_id || f.drive_file_id,
+              docId: f.id,
+            })),
+          }),
+        });
+        if (!res.ok) {
+          if (!cancelled) {
+            retryTimer = window.setTimeout(() => {
+              void requestMediaTokens(true);
+            }, 3000);
+          }
+          return;
+        }
+        const data = await res.json();
+        const returnedTokens =
+          data?.ok && data?.tokens && typeof data.tokens === 'object'
+            ? (data.tokens as Record<string, string>)
+            : null;
+        if (!cancelled && returnedTokens && Object.keys(returnedTokens).length > 0) {
+          lastAuthorizedKeyRef.current = batchKey;
+          setMediaStreamTokens((prev) => ({ ...prev, ...returnedTokens }));
+          // Clear any stale thumbnail failure state once fresh tokens arrive
+          setThumbFailedIds({});
+          setVideoThumbImgFailedIds({});
+        }
+      } catch {
+        if (!cancelled) {
+          retryTimer = window.setTimeout(() => {
+            void requestMediaTokens(true);
+          }, 3000);
+        }
+      }
+    };
+
+    void requestMediaTokens(false);
+    // Refresh short-lived 30-min tokens every 20 minutes
+    const refreshTimer = window.setInterval(() => {
+      void requestMediaTokens(true);
+    }, 20 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      window.clearInterval(refreshTimer);
+    };
+  }, [isOnline, currentUser, isWhitelisted, allAccessibleFiles, mediaStreamTokens]);
 
   // When a user opens a small file (<= 15MB) in the Preview Modal, warm it for offline viewing
   useEffect(() => {
@@ -2141,7 +2180,7 @@ export default function MyFriendZoneVaultPage() {
     const isAdminUser = myEmail === ADMIN_EMAIL;
 
     for (const file of allAccessibleFiles) {
-      if (file.isOptimistic || !file.id) continue;
+      if (file.isOptimistic || !file.id || file.id.startsWith('tgchan_')) continue;
       const canUpdate =
         isAdminUser || file.uploader_email.toLowerCase() === myEmail;
       if (!canUpdate) continue;
@@ -2157,8 +2196,10 @@ export default function MyFriendZoneVaultPage() {
         void (async () => {
           for (let attempt = 0; attempt < 6; attempt++) {
             try {
+              const idToken = await currentUser.getIdToken();
               const res = await fetch(
-                `/api/telegram/upload-status/${encodeURIComponent(rawId)}`
+                `/api/telegram/upload-status/${encodeURIComponent(rawId)}`,
+                { headers: { Authorization: `Bearer ${idToken}` } }
               );
               if (res.ok) {
                 const data = await res.json();
@@ -2221,11 +2262,10 @@ export default function MyFriendZoneVaultPage() {
       const parts = new Array<Blob>(ranges.length);
       let cursor = 0;
       const CONCURRENCY = 4;
-      const baseStreamUrl = `/api/drive/stream/${encodeURIComponent(
-        targetId
-      )}?messageId=${file.message_id || 0}&name=${encodeURIComponent(
-        file.title
-      )}&v=3`;
+      const baseStreamUrl = buildAuthorizedMediaUrl(file);
+      if (!baseStreamUrl) {
+        throw new Error('Media authorization token is not ready yet');
+      }
 
       const workers = Array.from(
         { length: Math.min(CONCURRENCY, ranges.length) },
@@ -2321,22 +2361,29 @@ export default function MyFriendZoneVaultPage() {
     }
   };
 
-  // Sign-In Handler
-  const handleGoogleSignIn = async () => {
+  // Sign-In Handler (forceSelectAccount === true only when switching accounts)
+  const handleGoogleSignIn = async (
+    forceSelectAccount?: boolean | React.MouseEvent
+  ) => {
     if (signInBusy) return;
     setSignInBusy(true);
     setAccessDeniedEmail(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithPopup(
+        auth,
+        forceSelectAccount === true ? googleSelectAccountProvider : googleProvider
+      );
     } catch (error: unknown) {
       const code =
         typeof error === 'object' && error !== null && 'code' in error
           ? String((error as { code?: string }).code)
           : '';
-      // Ignore normal user-initiated popup closure or duplicate popup cancellation
+      const msg = error instanceof Error ? error.message : String(error);
+      // Ignore normal user-initiated popup closure, duplicate popup cancellation, or internal popup race assertion
       if (
         code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request'
+        code === 'auth/cancelled-popup-request' ||
+        msg.includes('Pending promise was never set')
       ) {
         return;
       }
@@ -2351,8 +2398,11 @@ export default function MyFriendZoneVaultPage() {
     }
   };
 
-  // Sign-Out Handler
+  // Sign-Out Handler (explicit user action only)
   const handleSignOut = async () => {
+    try {
+      window.localStorage.removeItem('mfz_whitelisted_email');
+    } catch {}
     await signOut(auth);
     setCurrentUser(null);
     setIsWhitelisted(false);
@@ -2641,8 +2691,6 @@ export default function MyFriendZoneVaultPage() {
             item.file.type ||
             'application/octet-stream',
           caption: item.title,
-          botToken: driveStatus.botToken,
-          chatId: driveStatus.chatId,
           onProgress: (_uploadedBytes, pct) => {
             updateItem({
               status: 'uploading',
@@ -2661,6 +2709,11 @@ export default function MyFriendZoneVaultPage() {
 
         telegramFileId = uploaded.fileId;
         telegramMessageId = uploaded.messageId;
+        if (uploaded.streamSig) {
+          const fid = uploaded.fileId;
+          const sig = uploaded.streamSig;
+          setMediaStreamTokens((prev) => ({ ...prev, [fid]: sig }));
+        }
       }
 
       updateItem({
@@ -2731,10 +2784,12 @@ export default function MyFriendZoneVaultPage() {
         void (async () => {
           for (let poll = 0; poll < 10; poll++) {
             try {
+              const idToken = await getVaultAuthToken();
               const stRes = await fetch(
                 `/api/telegram/upload-status/${encodeURIComponent(
                   telegramFileId
-                )}`
+                )}`,
+                { headers: { Authorization: `Bearer ${idToken}` } }
               );
               if (stRes.ok) {
                 const stData = await stRes.json();
@@ -2966,7 +3021,33 @@ export default function MyFriendZoneVaultPage() {
       const targetFileId = deletingFile.file_id || deletingFile.drive_file_id;
       const targetMessageId = deletingFile.message_id || 0;
 
+      // 1. Verify ownership & sync deletion with Telegram backend BEFORE deleting Firestore doc
       if (!deletingFile.isOptimistic) {
+        try {
+          const idToken = await getVaultAuthToken();
+          await fetch('/api/telegram/delete', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              docId: deletingFile.id,
+              fileId: targetFileId,
+            }),
+          });
+        } catch {}
+      }
+
+      if (deletingFile.id.startsWith('tgchan_')) {
+        setChannelFeedFiles((prev) =>
+          prev.filter(
+            (f) =>
+              f.id !== deletingFile.id &&
+              (targetMessageId <= 1 || f.message_id !== targetMessageId)
+          )
+        );
+      } else if (!deletingFile.isOptimistic) {
         await deleteDoc(doc(db, 'media_files', deletingFile.id));
       } else {
         setOptimisticFiles((prev) =>
@@ -2974,15 +3055,11 @@ export default function MyFriendZoneVaultPage() {
         );
       }
 
-      // Sync deletion with Telegram Private Channel (-1004487494665) via deleteMessage
-      void fetch('/api/telegram/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileId: targetFileId,
-          messageId: targetMessageId,
-        }),
-      }).catch(() => {});
+      if (targetMessageId > 1) {
+        setChannelFeedFiles((prev) =>
+          prev.filter((f) => f.message_id !== targetMessageId)
+        );
+      }
 
       const deletedTitle = deletingFile.title;
       setDeletingFile(null);
@@ -3214,12 +3291,7 @@ export default function MyFriendZoneVaultPage() {
           )}
 
           <button
-            onClick={async () => {
-              try {
-                await signOut(auth);
-              } catch {}
-              void handleGoogleSignIn();
-            }}
+            onClick={() => void handleGoogleSignIn(true)}
             disabled={signInBusy}
             className="w-full min-h-[46px] px-5 rounded-2xl bg-[#2C0E12] hover:bg-[#3B1119] border border-[#8B1E41]/60 active:scale-[0.98] text-[#FFE4EC] font-semibold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
           >
@@ -4180,17 +4252,22 @@ export default function MyFriendZoneVaultPage() {
                       );
 
                       const targetFileId = file.file_id || file.drive_file_id;
-                      const localBlobUrl =
-                        localBlobUrls[targetFileId] ||
-                        localBlobUrls[file.drive_file_id];
                       const isCachedOffline = isFileCachedOffline(targetFileId);
-                      const streamUrl =
-                        localBlobUrl ||
-                        `/api/drive/stream/${encodeURIComponent(
-                          targetFileId
-                        )}?messageId=${file.message_id || 0}&name=${encodeURIComponent(
-                          file.title
-                        )}`;
+                      const retryNum = thumbRetryCounts[targetFileId] || 0;
+                      const hasThumbFailed = Boolean(thumbFailedIds[targetFileId]);
+                      const hasVideoThumbImgFailed = Boolean(
+                        videoThumbImgFailedIds[targetFileId]
+                      );
+                      const thumbStreamUrl = buildAuthorizedMediaUrl(file, {
+                        thumb: true,
+                        retry: retryNum,
+                      });
+                      const fullStreamUrl = buildAuthorizedMediaUrl(file, {
+                        retry: retryNum,
+                      });
+                      // For images: use fast ?thumb=1 on first try, fall back to fullStreamUrl on retry
+                      const activeImageSrc =
+                        retryNum >= 1 ? fullStreamUrl : thumbStreamUrl;
                       const videoThumb =
                         videoThumbnails[targetFileId] ||
                         videoThumbnails[file.drive_file_id];
@@ -4198,6 +4275,23 @@ export default function MyFriendZoneVaultPage() {
                         file.uploader_email,
                         file.uploader_name
                       );
+
+                      const handleThumbError = () => {
+                        if (retryNum < 2) {
+                          const nextRetry = retryNum + 1;
+                          window.setTimeout(() => {
+                            setThumbRetryCounts((prev) => ({
+                              ...prev,
+                              [targetFileId]: nextRetry,
+                            }));
+                          }, nextRetry * 1000);
+                        } else {
+                          setThumbFailedIds((prev) => ({
+                            ...prev,
+                            [targetFileId]: true,
+                          }));
+                        }
+                      };
 
                       return (
                         <motion.article
@@ -4221,23 +4315,45 @@ export default function MyFriendZoneVaultPage() {
                         >
                           {/* 1:1 Square Thumbnail Surface (Photo / Video Frame / Document) */}
                           {category === 'image' ? (
-                            <img
-                              src={streamUrl}
-                              alt={file.title}
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                              onLoad={() => {
-                                if (!isCachedOffline && isOnline) {
-                                  void cacheVaultItemForOffline(file, false);
-                                }
-                              }}
-                              onError={(e) => {
-                                (
-                                  e.currentTarget as HTMLImageElement
-                                ).style.display = 'none';
-                              }}
-                              className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                            />
+                            activeImageSrc && !hasThumbFailed ? (
+                              <img
+                                src={activeImageSrc}
+                                alt={file.title}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                onLoad={() => {
+                                  if (thumbFailedIds[targetFileId]) {
+                                    setThumbFailedIds((prev) => {
+                                      const next = { ...prev };
+                                      delete next[targetFileId];
+                                      return next;
+                                    });
+                                  }
+                                }}
+                                onError={handleThumbError}
+                                className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="w-full h-full bg-gradient-to-br from-[#2C0E12] via-[#3B1119] to-[#1A0508] flex flex-col items-center justify-center p-2.5 text-center">
+                                <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-2xl bg-[#8B1E41]/30 border border-[#C2185B]/45 flex items-center justify-center mb-1.5">
+                                  {!activeImageSrc ? (
+                                    <Loader2 className="w-4 h-4 text-[#FF80AB] animate-spin" />
+                                  ) : (
+                                    <ImageIcon className="w-4 h-4 sm:w-5 sm:h-5 text-[#FF80AB]" />
+                                  )}
+                                </div>
+                                <p className="text-[10px] sm:text-xs font-medium text-[#F8E2E8] line-clamp-2 leading-tight">
+                                  {file.title}
+                                </p>
+                                {hasThumbFailed && (
+                                  <span className="text-[9px] text-[#D4A5B2] mt-0.5">
+                                    {driveStatus.driveConfigured
+                                      ? 'Tap to open'
+                                      : 'Configure storage secrets'}
+                                  </span>
+                                )}
+                              </div>
+                            )
                           ) : category === 'video' ? (
                             <>
                               {videoThumb ? (
@@ -4246,74 +4362,63 @@ export default function MyFriendZoneVaultPage() {
                                   alt={file.title}
                                   className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 pointer-events-none"
                                 />
-                              ) : (
+                              ) : thumbStreamUrl && !hasVideoThumbImgFailed ? (
+                                <img
+                                  src={thumbStreamUrl}
+                                  alt={file.title}
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                  onError={() => {
+                                    setVideoThumbImgFailedIds((prev) => ({
+                                      ...prev,
+                                      [targetFileId]: true,
+                                    }));
+                                  }}
+                                  className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 pointer-events-none"
+                                />
+                              ) : fullStreamUrl && !hasThumbFailed ? (
                                 <video
-                                  src={`/api/drive/stream/${encodeURIComponent(
-                                    targetFileId
-                                  )}?messageId=${
-                                    file.message_id || 0
-                                  }&name=${encodeURIComponent(
-                                    file.title
-                                  )}&v=3#t=0.15`}
+                                  src={`${fullStreamUrl}#t=0.15`}
                                   preload="metadata"
                                   muted
                                   playsInline
                                   onLoadedData={(e) => {
-                                    const vid = e.currentTarget;
-                                    if (
-                                      !isCachedOffline &&
-                                      isOnline &&
-                                      file.size_bytes <= 15 * 1024 * 1024
-                                    ) {
-                                      void cacheVaultItemForOffline(
-                                        file,
-                                        false
-                                      );
-                                    }
                                     try {
-                                      const vw = vid.videoWidth || 360;
-                                      const vh = vid.videoHeight || 360;
-                                      const canvas =
-                                        document.createElement('canvas');
-                                      canvas.width = Math.min(360, vw);
-                                      canvas.height = Math.round(
-                                        (canvas.width / Math.max(vw, 1)) * vh
-                                      );
-                                      const ctx = canvas.getContext('2d');
-                                      if (ctx) {
-                                        ctx.drawImage(
-                                          vid,
-                                          0,
-                                          0,
-                                          canvas.width,
-                                          canvas.height
-                                        );
-                                        const dataUrl = canvas.toDataURL(
-                                          'image/jpeg',
-                                          0.75
-                                        );
-                                        if (dataUrl && dataUrl.length > 100) {
-                                          setVideoThumbnails((prev) => {
-                                            if (prev[targetFileId]) return prev;
-                                            const next = {
-                                              ...prev,
-                                              [targetFileId]: dataUrl,
-                                              [file.drive_file_id]: dataUrl,
-                                            };
-                                            try {
-                                              window.localStorage.setItem(
-                                                'mfz_video_thumbs_v1',
-                                                JSON.stringify(next)
-                                              );
-                                            } catch {}
-                                            return next;
-                                          });
+                                      const vid = e.currentTarget;
+                                      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                                        const canvas = document.createElement('canvas');
+                                        const scale = Math.min(1, 480 / vid.videoWidth);
+                                        canvas.width = Math.max(1, Math.round(vid.videoWidth * scale));
+                                        canvas.height = Math.max(1, Math.round(vid.videoHeight * scale));
+                                        const ctx = canvas.getContext('2d');
+                                        if (ctx) {
+                                          ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+                                          const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+                                          if (dataUrl.startsWith('data:image/jpeg')) {
+                                            setVideoThumbnails((prev) =>
+                                              prev[targetFileId]
+                                                ? prev
+                                                : { ...prev, [targetFileId]: dataUrl }
+                                            );
+                                          }
                                         }
                                       }
                                     } catch {}
                                   }}
+                                  onError={() => {
+                                    setThumbFailedIds((prev) => ({
+                                      ...prev,
+                                      [targetFileId]: true,
+                                    }));
+                                  }}
                                   className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 pointer-events-none"
                                 />
+                              ) : (
+                                <div className="w-full h-full bg-gradient-to-br from-[#2C0E12] via-[#3B1119] to-[#1A0508] flex flex-col items-center justify-center p-2.5 text-center">
+                                  <p className="text-[10px] sm:text-xs font-medium text-[#F8E2E8] line-clamp-2 leading-tight mt-10">
+                                    {file.title}
+                                  </p>
+                                </div>
                               )}
                               {/* Center Frosted Play Badge on Video Thumbnail */}
                               <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
@@ -5547,15 +5652,9 @@ export default function MyFriendZoneVaultPage() {
                   </motion.button>
                   <a
                     href={
-                      localBlobUrls[
-                        previewFile.file_id || previewFile.drive_file_id
-                      ] ||
-                      localBlobUrls[previewFile.drive_file_id] ||
-                      `/api/drive/stream/${encodeURIComponent(
-                        previewFile.file_id || previewFile.drive_file_id
-                      )}?download=true&messageId=${
-                        previewFile.message_id || 0
-                      }&name=${encodeURIComponent(previewFile.title)}`
+                      buildAuthorizedMediaUrl(previewFile, {
+                        download: true,
+                      }) || '#'
                     }
                     onClick={(e) => handleSmartDownload(previewFile, e)}
                     download={previewFile.title}
@@ -5613,33 +5712,14 @@ export default function MyFriendZoneVaultPage() {
                 'video' ? (
                   <video
                     key={previewFile.file_id || previewFile.drive_file_id}
-                    src={(() => {
-                      const targetId =
-                        previewFile.file_id || previewFile.drive_file_id;
-                      const networkStreamUrl = `/api/drive/stream/${encodeURIComponent(
-                        targetId
-                      )}?messageId=${
-                        previewFile.message_id || 0
-                      }&name=${encodeURIComponent(previewFile.title)}&v=3`;
-                      const candidateBlobUrl =
-                        localBlobUrls[targetId] ||
-                        localBlobUrls[previewFile.drive_file_id];
-                      // Use localBlobUrl only for active 0-second optimistic drops or when offline;
-                      // when online, stream via HTTP 206 8MB Byte-Range chunks for clean playback.
-                      if (
-                        candidateBlobUrl &&
-                        (targetId.startsWith('opt_') ||
-                          previewFile.isOptimistic ||
-                          !isOnline)
-                      ) {
-                        return candidateBlobUrl;
-                      }
-                      return networkStreamUrl;
-                    })()}
+                    src={buildAuthorizedMediaUrl(previewFile) || undefined}
                     poster={
                       videoThumbnails[
                         previewFile.file_id || previewFile.drive_file_id
-                      ] || videoThumbnails[previewFile.drive_file_id]
+                      ] ||
+                      videoThumbnails[previewFile.drive_file_id] ||
+                      buildAuthorizedMediaUrl(previewFile, { thumb: true }) ||
+                      undefined
                     }
                     controls
                     autoPlay
@@ -5656,15 +5736,10 @@ export default function MyFriendZoneVaultPage() {
                         String(retryCount + 1)
                       );
                       const savedTime = vid.currentTime || 0;
-                      const targetId =
-                        previewFile.file_id || previewFile.drive_file_id;
-                      const fallbackUrl = `/api/drive/stream/${encodeURIComponent(
-                        targetId
-                      )}?messageId=${
-                        previewFile.message_id || 0
-                      }&name=${encodeURIComponent(previewFile.title)}&v=3&r=${
-                        retryCount + 1
-                      }`;
+                      const fallbackUrl = buildAuthorizedMediaUrl(previewFile, {
+                        retry: retryCount + 1,
+                      });
+                      if (!fallbackUrl) return;
                       vid.src = fallbackUrl;
                       vid.load();
                       if (savedTime > 0) {
@@ -5677,17 +5752,7 @@ export default function MyFriendZoneVaultPage() {
                 ) : getMediaCategory(previewFile.mime_type, previewFile.title) ===
                   'image' ? (
                   <img
-                    src={
-                      localBlobUrls[
-                        previewFile.file_id || previewFile.drive_file_id
-                      ] ||
-                      localBlobUrls[previewFile.drive_file_id] ||
-                      `/api/drive/stream/${encodeURIComponent(
-                        previewFile.file_id || previewFile.drive_file_id
-                      )}?messageId=${
-                        previewFile.message_id || 0
-                      }&name=${encodeURIComponent(previewFile.title)}`
-                    }
+                    src={buildAuthorizedMediaUrl(previewFile) || undefined}
                     alt={previewFile.title}
                     referrerPolicy="no-referrer"
                     className="w-full h-full max-h-[72vh] object-contain"
@@ -5708,15 +5773,9 @@ export default function MyFriendZoneVaultPage() {
                     </div>
                     <a
                       href={
-                        localBlobUrls[
-                          previewFile.file_id || previewFile.drive_file_id
-                        ] ||
-                        localBlobUrls[previewFile.drive_file_id] ||
-                        `/api/drive/stream/${encodeURIComponent(
-                          previewFile.file_id || previewFile.drive_file_id
-                        )}?download=true&messageId=${
-                          previewFile.message_id || 0
-                        }&name=${encodeURIComponent(previewFile.title)}`
+                        buildAuthorizedMediaUrl(previewFile, {
+                          download: true,
+                        }) || '#'
                       }
                       onClick={(e) => handleSmartDownload(previewFile, e)}
                       download={previewFile.title}

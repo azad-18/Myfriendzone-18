@@ -1,5 +1,0 @@
-{
-  "summary":  "Updated code reference artifact containing the Firebase configuration, Telegram Bot API + GramJS MTProto Express routes (chunked uploads, cold-start range streaming, and synchronized deletion), and Firestore Security Rules.",
-  "updatedAt":  "2026-11-02T07:21:24.543228261Z",
-  "userFacing":  true
-}

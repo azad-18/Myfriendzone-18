@@ -10,8 +10,8 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #1F080C;
-    color: #FFF5F7;
+    background-color: #07080C;
+    color: #F8FAFC;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     -webkit-tap-highlight-color: transparent;
@@ -34,6 +34,46 @@
   }
 }
 
+/* VisionOS Spatial Aurora & Holographic Shimmer Animations */
+@keyframes auroraPulse {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08) translate3d(12px, -10px, 0);
+  }
+}
+
+@keyframes holoBeam {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.animate-aurora {
+  animation: auroraPulse 10s ease-in-out infinite;
+}
+
+.animate-holo-beam {
+  background-size: 200% 200%;
+  animation: holoBeam 6s ease infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-aurora,
+  .animate-holo-beam {
+    animation: none !important;
+  }
+}
+
 /* Hide scrollbars on horizontal touch carousels while keeping scrollability */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
@@ -43,21 +83,21 @@
   scrollbar-width: none;
 }
 
-/* Custom scrollbar for luxury maroon darkroom vault */
+/* Custom scrollbar for VisionOS Spatial Obsidian Lounge */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #2C0E12;
+  background: #07080C;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #63192D;
-  border-radius: 4px;
+  background: #1E2436;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #8B1E41;
+  background: #6366F1;
 }

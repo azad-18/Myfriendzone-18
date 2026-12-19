@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+.mcp.json
+public/assets/aistudio/

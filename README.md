@@ -1,31 +1,31 @@
 # MyFriendZone — Private Circle Media Vault
 
-**MyFriendZone** is an invite-only, luxury darkroom media vault (`#2C0E12` / `#240A0E` deep maroon & dark pink aesthetic) built for sharing original-quality videos, photos, and documents with an approved circle of friends.
+**MyFriendZone** is an invite-only darkroom media vault (`#2C0E12` / `#240A0E` deep maroon & dark pink aesthetic) built for sharing original-quality videos, photos, and documents with an approved circle of friends.
 
-It pairs **Firebase Authentication & Cloud Firestore** for zero-trust access control with a **High-Speed Telegram Private Channel + GramJS MTProto Storage Engine** that supports files up to **2 GB** with zero-wait optimistic playback and HTTP `206 Partial Content` byte-range streaming.
+It pairs **Firebase Authentication & Cloud Firestore** for zero-trust access control with a **Telegram Private Channel + GramJS MTProto Storage Engine** that supports large files with optimistic playback, authenticated media streaming, and HTTP `206 Partial Content` byte-range streaming.
 
 ---
 
 ## Key Features
 
 - **Zero-Trust Google Whitelist & Admin Governance**:
-  - Only verified Google accounts in `/allowed_users` can enter the vault.
-  - Regular members can submit friend invites to `/friend_requests`; only the Crew Curator / Admin (`azad.01813k@gmail.com`) can approve or remove members.
+  - Only verified Google accounts (`email_verified == true`) in `/allowed_users` can enter the vault.
+  - Regular members can submit friend invites to `/friend_requests`; only the Crew Curator / Admin can approve or remove members.
   - Member email addresses are hidden from non-admin members (`Private circle member`) for privacy.
 - **Group & Mutual Personal Sharing**:
   - **Group Drop**: Visible to all whitelisted circle members.
   - **Personal Share**: Visible strictly to the uploader, the selected recipient(s), and the Admin for platform safety oversight.
-- **High-Speed Unlimited Telegram Storage Engine (Up to 2 GB)**:
-  - **Instant Optimistic UI (`0ms`)**: Dropped files immediately play in the gallery via a local `Blob` URL and IndexedDB cache while uploading in the floating drawer.
-  - **Smart Client Image Compression**: Photos over `2 MB` are compressed client-side into high-quality WebP (`0.85` quality) before uploading so photos finish in ~1 second.
-  - **4x Parallel Chunked Uploads (`> 8 MB`)**: Bypasses Google Cloud Run's `32 MB` HTTP request body limit by slicing large videos/files into `4 MB` chunks uploaded 4x in parallel (`PUT /api/telegram/upload-chunk`) with byte-count verification and automatic retry.
-  - **16-Worker GramJS MTProto Delivery**: Large files (`> 20 MB` up to `2 GB`) are uploaded to the Telegram Private Channel (`-1004487494665`) via GramJS MTProto (`supportsStreaming: true`, `nosoundVideo: false`) with automatic Firestore `message_id` backfilling.
-- **Unbreakable Live Video Streaming & Smart Downloads**:
-  - **Capped `206 Partial Content` Streaming**: Video byte-range responses are capped at `8 MB` per chunk so open-ended `Range: bytes=0-` requests never trigger Cloud Run's `32 MB` response limit.
-  - **Cold-Start Self-Healing & Direct MTProto Slicing**: If a live container restarts or `/tmp/` is cleared, the server resolves the Telegram channel message (by `message_id` or caption/filename), immediately streams `2 MB` byte-ranges directly from Telegram DC5 (`client.iterDownload`), and atomically populates the local disk cache via a `.part` file in the background.
-  - **Chunked Parallel "Save" (`> 20 MB`)**: Clicking **Save** on large videos or APKs downloads 4x parallel `8 MB` byte-range slices and assembles them client-side into a single file download.
+- **Authenticated Backend Proxy & Scoped Media URLs**:
+  - All `/api/telegram/*` and `/api/drive/*` routes verify the caller's Firebase ID token (`Authorization: Bearer <idToken>`) and check whitelist/document permissions server-side.
+  - Media streaming uses short-lived, per-file HMAC-signed URLs minted only after verifying Firestore/whitelist access, eliminating anonymous streaming and message enumeration.
+  - Telegram credentials stay strictly on the server via environment variables and are never exposed to the browser.
+- **High-Speed Telegram Storage & Resilient Thumbnails**:
+  - **Instant Optimistic UI (`0ms`)**: Dropped files immediately appear via a local `Blob` URL and IndexedDB cache while uploading in the background drawer.
+  - **Smart Client Image Compression**: Large photos are compressed client-side into high-quality WebP before uploading.
+  - **Parallel Chunked Uploads (`> 8 MB`)**: Slices large videos/files into `8 MB` chunks (`PUT /api/telegram/upload-chunk`) with byte-length validation and automatic retry.
+  - **Deduplicated Thumbnail & Range Streaming**: Server-side deduplication, GramJS concurrency control, magic-byte MIME detection, and Telegram video thumbnail extraction keep gallery thumbnails fast and reliable.
 - **Synchronized Deletion**:
-  - Deleting a media item removes the Firestore document, deletes the local cache file, and deletes the corresponding message from the Telegram Private Channel (`deleteMessage` + `client.deleteMessages`).
+  - Deleting a media item verifies uploader/admin ownership, removes the Firestore document, deletes the local cache file, and removes the corresponding message from the Telegram Private Channel.
 
 ---
 
@@ -33,30 +33,33 @@ It pairs **Firebase Authentication & Cloud Firestore** for zero-trust access con
 
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Framer Motion, Lucide Icons, Vite
 - **Authentication & Database**: Firebase Authentication (Google Sign-In) & Cloud Firestore
-- **Storage Backend**: Node.js / Express (`server.ts`), Telegram Bot API (`<= 20 MB`), GramJS MTProto (`telegram` package, `> 20 MB` up to `2 GB`)
-- **PWA Support**: Installable Web App Manifest (`manifest.json`) + Network-First Service Worker (`sw.js` v3)
+- **Storage Backend**: Node.js / Express (`server.ts`), Telegram Bot API, GramJS MTProto (`telegram` package)
+- **PWA Support**: Installable Web App Manifest (`manifest.webmanifest`) + Service Worker (`sw.js`)
 
 ---
 
 ## Environment Variables
 
-Copy `.env.example` to `.env` (or configure in your deployment environment):
+Copy `.env.example` to `.env` (or configure secrets in your hosting environment). Never commit live tokens or keys to version control.
 
 ```bash
-# Firebase Configuration
-NEXT_PUBLIC_FIREBASE_API_KEY="YOUR_FIREBASE_API_KEY"
-NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN="YOUR_PROJECT.firebaseapp.com"
-NEXT_PUBLIC_FIREBASE_PROJECT_ID="YOUR_PROJECT_ID"
-NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET="YOUR_PROJECT.firebasestorage.app"
-NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID="YOUR_MESSAGING_SENDER_ID"
-NEXT_PUBLIC_FIREBASE_APP_ID="YOUR_APP_ID"
-NEXT_PUBLIC_FIREBASE_DATABASE_ID="(default)"
+# Firebase Configuration (optional override over firebase-applet-config.json)
+VITE_FIREBASE_API_KEY="YOUR_FIREBASE_API_KEY"
+VITE_FIREBASE_AUTH_DOMAIN="YOUR_PROJECT.firebaseapp.com"
+VITE_FIREBASE_PROJECT_ID="YOUR_PROJECT_ID"
+VITE_FIREBASE_STORAGE_BUCKET="YOUR_PROJECT.firebasestorage.app"
+VITE_FIREBASE_MESSAGING_SENDER_ID="YOUR_MESSAGING_SENDER_ID"
+VITE_FIREBASE_APP_ID="YOUR_APP_ID"
+VITE_FIREBASE_DATABASE_ID="(default)"
 
-# Telegram Private Channel Storage Engine (Bot API + GramJS MTProto)
-TELEGRAM_BOT_TOKEN="9261614433:AAG54MUZy5DsVV5IgrFGKuriBuAyKbUiduU"
-TELEGRAM_CHAT_ID="-1004487494665"
-TELEGRAM_API_ID="35979336"
-TELEGRAM_API_HASH="0560c70ca187ac68c595d1ca531e833a"
+# Telegram Private Channel Storage Engine (Server-Side Only)
+TELEGRAM_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
+TELEGRAM_CHAT_ID="YOUR_TELEGRAM_PRIVATE_CHANNEL_CHAT_ID"
+TELEGRAM_API_ID="YOUR_TELEGRAM_API_ID"
+TELEGRAM_API_HASH="YOUR_TELEGRAM_API_HASH"
+
+# Optional HMAC signing secret for short-lived scoped media stream URLs
+MEDIA_SIGNING_SECRET="YOUR_RANDOM_64_HEX_SECRET"
 ```
 
 ---
@@ -84,16 +87,16 @@ npm start
 
 ## API Overview (`server.ts`)
 
+All endpoints require a valid Firebase Auth ID token (`Authorization: Bearer <idToken>`) unless using a short-lived signed media URL (`?sig=...`) for streaming.
+
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/api/telegram/upload` | `POST` | Direct binary upload for files `<= 8 MB` to Telegram Private Channel |
-| `/api/telegram/upload-init` | `POST` | Initializes a chunked upload session for files `> 8 MB` |
-| `/api/telegram/upload-chunk` | `PUT` | Writes a `4 MB` chunk at `chunkIndex * chunkSize` with byte-length validation |
-| `/api/telegram/upload-complete` | `POST` | Finalizes chunked upload, returns fast file ID, and starts background MTProto upload |
-| `/api/telegram/upload-status/:fileId` | `GET` | Resolves permanent Telegram `file_id` and `message_id` after background MTProto delivery |
-| `/api/drive/stream/:fileId` | `GET` | Streams media with `206 Partial Content` (`<= 8 MB` chunks) from disk cache or cold-start MTProto |
-| `/api/telegram/delete` | `POST` | Deletes media from local cache and Telegram Private Channel (`-1004487494665`) |
-
----
-
-*Made with ❤️ love by Azad*
+| `/api/telegram/status` | `GET` | Returns boolean storage configuration status (no secrets) |
+| `/api/telegram/authorize-media` | `POST` | Verifies Firestore/whitelist access and mints short-lived per-file signed stream URLs |
+| `/api/telegram/upload` | `PUT` | Direct binary upload for files `<= 8 MB` |
+| `/api/telegram/upload-chunk` | `PUT` | Writes an `8 MB` positional chunk with offset, size, and ownership checks |
+| `/api/telegram/upload-complete` | `POST` | Finalizes chunked upload and delivers to the Telegram Private Channel |
+| `/api/telegram/upload-status/:fileId` | `GET` | Resolves permanent Telegram `file_id` and `message_id` after background delivery |
+| `/api/telegram/channel-feed` | `GET` | Lists authorized group media items with signed stream tokens |
+| `/api/drive/stream/:fileId` | `GET` | Streams authorized media (`200` / `206 Partial Content`) or `?thumb=1` video/photo thumbnails |
+| `/api/telegram/delete` | `POST` | Verifies owner/admin authorization and deletes media from cache and Telegram |

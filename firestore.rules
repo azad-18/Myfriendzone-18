@@ -168,6 +168,48 @@ service cloud.firestore {
         && data.created_at is timestamp;
     }
 
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'user_uid',
+          'user_email',
+          'display_name',
+          'avatar_url',
+          'created_at',
+          'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'user_uid',
+          'user_email',
+          'display_name',
+          'avatar_url',
+          'bio',
+          'created_at',
+          'updated_at'
+        ])
+        && data.user_uid is string
+        && data.user_uid == userId
+        && data.user_uid.size() >= 1
+        && data.user_uid.size() <= 128
+        && data.user_uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user_email is string
+        && data.user_email.size() >= 3
+        && data.user_email.size() <= 128
+        && data.user_email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$')
+        && data.display_name is string
+        && data.display_name.size() >= 1
+        && data.display_name.size() <= 100
+        && data.avatar_url is string
+        && data.avatar_url.size() >= 0
+        && data.avatar_url.size() <= 90000
+        && (!('bio' in data) || (
+          data.bio is string
+          && data.bio.size() >= 0
+          && data.bio.size() <= 300
+        ))
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
     // 1. Whitelist Collection: /allowed_users/{emailId}
     // Only Admin (isBootstrapOwner) can directly add, update, or delete approved members.
     match /allowed_users/{emailId} {
@@ -254,10 +296,21 @@ service cloud.firestore {
         && isValidMediaFile(incoming())
         && (existing().uploader_email == userEmail() || isBootstrapOwner())
         && incoming().uploader_email == existing().uploader_email
+        && incoming().drive_file_id == existing().drive_file_id
         && incoming().mime_type == existing().mime_type
         && incoming().size_bytes == existing().size_bytes
         && incoming().created_at == existing().created_at
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'visibility', 'shared_with', 'drive_file_id', 'file_id', 'message_id'])
+        && (
+          // Action 1: Edit title / visibility / shared_with
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'visibility', 'shared_with']) ||
+          // Action 2: One-time post-upload Telegram message_id & file_id backfill
+          (
+            (!('message_id' in existing()) || existing().message_id <= 1)
+            && ('message_id' in incoming())
+            && incoming().message_id > 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['file_id', 'message_id'])
+          )
+        )
         && isWhitelisted();
 
       allow delete: if isSignedIn()
@@ -291,6 +344,40 @@ service cloud.firestore {
         && isValidId(favoriteId)
         && existing().user_uid == request.auth.uid
         && existing().user_email == userEmail()
+        && isWhitelisted();
+    }
+
+    // 5. User Profiles Collection: /user_profiles/{userId}
+    match /user_profiles/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && (userId == request.auth.uid || isWhitelisted());
+
+      allow list: if isWhitelisted();
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming(), userId)
+        && incoming().user_email == userEmail()
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time
+        && isWhitelisted();
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && (userId == request.auth.uid || isBootstrapOwner())
+        && isValidUserProfile(incoming(), userId)
+        && incoming().user_uid == existing().user_uid
+        && incoming().user_email == existing().user_email
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['display_name', 'avatar_url', 'bio', 'updated_at'])
+        && isWhitelisted();
+
+      allow delete: if isSignedIn()
+        && isValidId(userId)
+        && (userId == request.auth.uid || isBootstrapOwner())
         && isWhitelisted();
     }
   }

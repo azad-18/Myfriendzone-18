@@ -182,6 +182,64 @@
         }
       },
       "required": ["user_uid", "user_email", "file_id", "created_at"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Custom user profile containing display name, avatar URL, and bio for a whitelisted member in user_profiles.",
+      "type": "object",
+      "properties": {
+        "user_uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user (matches document ID).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user_email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email address of the user.",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "display_name": {
+          "type": "string",
+          "description": "Custom display name set by the user.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "avatar_url": {
+          "type": "string",
+          "description": "Avatar image URL or compressed square WebP data URL.",
+          "minLength": 0,
+          "maxLength": 90000
+        },
+        "bio": {
+          "type": "string",
+          "description": "Optional status note or bio for the crew profile.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user profile was created."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user profile was last updated."
+        }
+      },
+      "required": [
+        "user_uid",
+        "user_email",
+        "display_name",
+        "avatar_url",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -208,6 +266,12 @@
         "$ref": "#/entities/Favorite"
       },
       "description": "User favorites collection storing hearted media file references."
+    },
+    "/user_profiles/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "User profiles collection keyed by Firebase Auth UID storing display name, avatar URL, and bio."
     }
   }
 }
